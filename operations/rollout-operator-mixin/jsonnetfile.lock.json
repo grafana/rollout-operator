@@ -8,7 +8,7 @@
           "subdir": "grafana-builder"
         }
       },
-      "version": "7065b6fe6e4bb633d6b60166346e5418eae3237f",
+      "version": "05c398b4b1686af45bbf63913897688557c30671",
       "sum": "FqEJAICz9T90PMJLW8i4HXazyWQPNzi68A8UauXa7GQ="
     },
     {
@@ -18,7 +18,7 @@
           "subdir": "mixin-utils"
         }
       },
-      "version": "7065b6fe6e4bb633d6b60166346e5418eae3237f",
+      "version": "05c398b4b1686af45bbf63913897688557c30671",
       "sum": "pdZBifAdc1FjwhKRZIpSF/Hi2C9P9nsExGJxgxNHGRk="
     }
   ],
