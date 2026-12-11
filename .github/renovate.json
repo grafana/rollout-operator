@@ -28,6 +28,7 @@
         ],
         "depNameTemplate": "kubernetes",
         "datasourceTemplate": "endoflife-date",
+        "extractVersionTemplate": "^(?<version>\\d+\\.\\d+)",
         "versioningTemplate": "semver-coerced"
       },
       {
@@ -38,7 +39,8 @@
           "JSONNET_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
         "depNameTemplate": "google/go-jsonnet",
-        "datasourceTemplate": "github-releases"
+        "datasourceTemplate": "github-releases",
+        "extractVersionTemplate": "^v(?<version>.*)$"
       },
       {
         "customType": "regex",
@@ -48,7 +50,8 @@
           "CONFTEST_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
         "depNameTemplate": "open-policy-agent/conftest",
-        "datasourceTemplate": "github-releases"
+        "datasourceTemplate": "github-releases",
+        "extractVersionTemplate": "^v(?<version>.*)$"
       },
       {
         "customType": "regex",
@@ -58,7 +61,8 @@
           "MISSPELL_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
         "depNameTemplate": "client9/misspell",
-        "datasourceTemplate": "github-releases"
+        "datasourceTemplate": "github-releases",
+        "extractVersionTemplate": "^v(?<version>.*)$"
       },
       {
         "customType": "regex",
