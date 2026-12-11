@@ -12,7 +12,7 @@
       {
         "customType": "regex",
         "description": "Update kind image used in integration tests",
-        "managerFilePatterns": ["^integration/util_test\\.go$"],
+        "managerFilePatterns": ["integration/util_test.go"],
         "matchStrings": [
           "kindest/node:(?<currentValue>v[\\d.]+)"
         ],
@@ -22,7 +22,7 @@
       {
         "customType": "regex",
         "description": "Update Kubernetes version in test Tanka init",
-        "managerFilePatterns": ["^(integration/jsonnet-integration|operations/rollout-operator-tests)/build\\.sh$"],
+        "managerFilePatterns": ["integration/jsonnet-integration/build.sh", "operations/rollout-operator-tests/build.sh"],
         "matchStrings": [
           "tk init --k8s=\"(?<currentValue>[\\d.]+)\""
         ],
@@ -33,7 +33,7 @@
       {
         "customType": "regex",
         "description": "Update go-jsonnet version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
           "JSONNET_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
@@ -43,7 +43,7 @@
       {
         "customType": "regex",
         "description": "Update conftest version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
           "CONFTEST_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
@@ -53,7 +53,7 @@
       {
         "customType": "regex",
         "description": "Update misspell version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
           "MISSPELL_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
@@ -63,7 +63,7 @@
       {
         "customType": "regex",
         "description": "Update prettier version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
           "PRETTIER_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
