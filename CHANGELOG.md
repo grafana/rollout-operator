@@ -2,6 +2,8 @@
 
 ## main / unreleased
 
+## v0.43.0
+
 * [ENHANCEMENT] Updated dependencies, including: #555 #572 #573
   * `github.com/grafana/dskit` from `v0.0.0-20260814134254-4a836a70f745` to `v0.0.0-20261210133530-f2145f7bf0c6`
   * `github.com/prometheus/client_golang` from `v1.24.1` to `v1.25.0`
