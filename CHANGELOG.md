@@ -2,6 +2,8 @@
 
 ## main / unreleased
 
+* [FEATURE] Add a reusable health-check observer, Prometheus evaluator, and rollout policy gate. Workload controller integration remains separate.
+
 * [FEATURE] Add the opt-in RolloutHealthCheck API, configuration validation, and validating webhook. Health evaluation and rollout gating are not enabled yet.
 
 ## v0.43.0
