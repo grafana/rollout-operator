@@ -28,6 +28,8 @@
 
   _config+:: {
     rollout_operator_enabled: true,
+    // Install the health-check API only after the webhook-capable image is deployed.
+    rollout_health_check_enabled: false,
     rollout_operator_leader_election_enabled: false,
 
     // Configure the rollout operator to accept webhook requests made as part of scaling
@@ -63,6 +65,10 @@
   assert !$._config.ignore_rollout_operator_zpdb_eviction_webhook_failures || $._config.rollout_operator_webhooks_enabled : 'ignore_rollout_operator_zpdb_eviction_webhook_failures requires rollout_operator_webhooks_enabled=true',
   assert !$._config.ignore_rollout_operator_zpdb_validation_webhook_failures || $._config.rollout_operator_webhooks_enabled : 'ignore_rollout_operator_zpdb_validation_webhook_failures requires rollout_operator_webhooks_enabled=true',
   assert !$._config.replica_template_custom_resource_definition_enabled || $._config.rollout_operator_webhooks_enabled : 'replica_template_custom_resource_definition_enabled requires rollout_operator_webhooks_enabled=true',
+
+  assert !$._config.rollout_health_check_enabled || $._config.rollout_operator_webhooks_enabled : 'rollout_health_check_enabled requires rollout_operator_webhooks_enabled=true',
+
+  rollout_health_check_custom_resource: if !$._config.rollout_health_check_enabled then null else std.parseYaml(importstr 'crds/rollout-health-check.yaml'),
 
   local enableWebhooks = $._config.rollout_operator_replica_template_access_enabled || $._config.rollout_operator_webhooks_enabled,
 
@@ -218,6 +224,43 @@
       name: 'rollout-operator',
       namespace: $._config.namespace,
     }),
+
+  rollout_health_check_validation_webhook: if !$._config.rollout_health_check_enabled then null else
+    validatingWebhookConfiguration.new('rollout-health-check-validation-%s' % $._config.namespace) +
+    validatingWebhookConfiguration.mixin.metadata.withLabels({
+      'grafana.com/namespace': $._config.namespace,
+      'grafana.com/inject-rollout-operator-ca': 'true',
+    }) +
+    validatingWebhookConfiguration.withWebhooksMixin([
+      validatingWebhook.withName('rollout-health-check-validation-%s.grafana.com' % $._config.namespace)
+      + validatingWebhook.withAdmissionReviewVersions(['v1'])
+      + validatingWebhook.withFailurePolicy('Fail')
+      + validatingWebhook.withSideEffects('None')
+      + validatingWebhook.withRulesMixin([
+        {
+          apiGroups: ['rollout-operator.grafana.com'],
+          apiVersions: ['v1'],
+          operations: ['CREATE', 'UPDATE'],
+          resources: ['rollouthealthchecks'],
+          scope: 'Namespaced',
+        },
+      ])
+      + {
+        namespaceSelector: {
+          matchLabels: {
+            'kubernetes.io/metadata.name': $._config.namespace,
+          },
+        },
+        clientConfig: {
+          service: {
+            name: 'rollout-operator',
+            namespace: $._config.namespace,
+            path: '/admission/rollout-health-check-validation',
+            port: 443,
+          },
+        },
+      },
+    ]),
 
   zpdb_validation_webhook: if !enableWebhooks then null else
     validatingWebhookConfiguration.new('zpdb-validation-%s' % $._config.namespace) +

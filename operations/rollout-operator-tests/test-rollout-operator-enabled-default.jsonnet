@@ -6,6 +6,8 @@ local manifests = rollout_operator {
   },
 };
 
+assert manifests.rollout_health_check_custom_resource == null;
+assert manifests.rollout_health_check_validation_webhook == null;
 assert !std.objectHas(manifests.rollout_operator_args, 'leader-election.enabled');
 assert !std.objectHas(manifests.rollout_operator_container, 'env');
 manifests
