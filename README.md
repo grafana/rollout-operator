@@ -673,9 +673,9 @@ Depending on the failure scenario, the new leader may take time to start serving
 ## RolloutHealthCheck API (preparation)
 
 `RolloutHealthCheck` is a namespaced configuration API for health checks shared by
-workload rollout controllers. This release adds schema validation and the
-`/admission/rollout-health-check-validation` admission endpoint. It does not yet
-query Prometheus or gate rollout progression.
+workload rollout controllers. The API provides schema validation and the
+`/admission/rollout-health-check-validation` admission endpoint. The operator does not yet
+wire health checks into rollout controllers.
 
 See [the example](development/rollout-health-check-example.yaml) for the API.
 The policy requires a nonempty `selector.matchLabels`, an HTTP(S) `prometheusURL`,
@@ -708,4 +708,51 @@ required for a bound policy. The UID comes from the workload's `metadata.uid`;
 revision changes for each new rollout (including restarts and rollbacks); step
 changes with the candidate/stable pod sets or baseline timestamp and remains
 stable across retries. Rollout group and pod names are not substitutes for these
-fields. These types intentionally do not implement evaluation or gating.
+fields. The reusable engine below implements evaluation and policy handling; workload
+controllers must call it explicitly.
+
+### Reusable health-check engine
+
+`healthcheck.Observer` watches policies in one namespace. `Start(ctx)` waits for
+initial event handlers to synchronize and can be canceled; `Stop()` is idempotent.
+The observer reports readiness separately from a missing policy. Its readiness
+becomes false on watch errors, and the gate pauses while the observer is unready.
+Invalid updates retain a validation error instead of the old cached policy,
+so a bound workload pauses until the policy is corrected or removed. Recreated policies are distinguished
+by Kubernetes UID, so a delayed delete cannot remove a newer object with the same
+name. Treat configurations returned by `Lookup` as immutable.
+
+`healthcheck.Evaluator` queries candidate pods at the evaluation time and stable
+pods at the supplied baseline timestamp, then evaluates the success expression.
+Queries use namespace and pod matchers, allowing both application metrics and
+kube-state-metrics signals. Namespace, candidate/stable pod sets, and baseline
+time must be supplied. Scalars are required: empty results and NaN are no-data;
+nonempty vectors, infinite values, warnings, and non-boolean success scalars are
+errors. Each query has the configured internal timeout (10s by default).
+
+`healthcheck.Gate` applies retry and consecutive-result policies across calls.
+Each check keeps its own evaluation deadline, so a short retry interval does not
+cause other checks to run early. Errors and no-data interrupt consecutive
+success/failure runs. Policies default to pausing; `Warn` and `Disabled` permit
+progress only once their configured threshold is reached. Missing policies or
+selector mismatches bypass the gate with misconfiguration events and metrics,
+following the binding contract.
+
+Callers must provide the explicit request identity described above.
+State is isolated by that identity
+and resets when the policy changes, is recreated, or its binding is removed or
+invalid. Concurrent calls for one state are serialized. `Decision.RequeueAfter`
+returns the earliest next check deadline; no retry sleeps occur inside the gate.
+Call `Forget` when a rollout finishes or a workload is deleted to release cached
+state. Cleanup serializes with evaluations for the same identity. State is in memory: restart
+requires collecting fresh consecutive results again.
+
+Pass an event recorder and a Prometheus registerer to enable events and metrics.
+Metrics cover observer readiness, configuration changes, check outcomes, query
+duration, and blocked/misconfigured rollout groups. Group gauges remain set while
+any tracked workload in that group is affected. `Metrics.DeleteGroup` removes
+series after the caller has forgotten all workloads in a deleted group.
+
+The package is not started from `main` yet and adds no workload controller hooks
+or watcher RBAC. Those are separate integration steps; installing the API alone
+does not enable health gating.

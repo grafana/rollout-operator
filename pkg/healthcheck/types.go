@@ -71,7 +71,8 @@ type Decision struct {
 	ShouldPause bool
 	// Reason is a human-readable explanation when ShouldPause or a warning/misconfiguration occurred.
 	Reason string
-	// RequeueAfter is the delay until a paused decision should be evaluated again.
+	// RequeueAfter is the delay until the next check is due, including when the
+	// current decision permits progress.
 	RequeueAfter time.Duration
 }
 

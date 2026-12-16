@@ -1,0 +1,467 @@
+package healthcheck
+
+import (
+	"context"
+	"errors"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-kit/log"
+	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/model"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/record"
+
+	"github.com/grafana/rollout-operator/pkg/config"
+)
+
+func engineFixture(t *testing.T, checks ...Check) (*Gate, *fakeQuerier, *Config, Request) {
+	t.Helper()
+	cfg := &Config{Name: "hc", UID: "policy-1", Namespace: "ns", Generation: 1, PrometheusURL: "http://prometheus", Selector: labels.SelectorFromSet(labels.Set{"rollout-group": "ingester"}), Checks: checks}
+	q := &fakeQuerier{}
+	g := NewGate(staticProvider{cfg}, NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
+	target := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "ns", Labels: map[string]string{"rollout-group": "ingester"}, Annotations: map[string]string{config.RolloutHealthCheckAnnotationKey: "hc"}}}
+	req := requestForStatefulSet(target)
+	req.Now = time.Unix(2000, 0)
+	return g, q, cfg, req
+}
+func sequence(values ...float64) []func() (model.Value, error) {
+	out := make([]func() (model.Value, error), 0, len(values))
+	for _, v := range values {
+		out = append(out, func() (model.Value, error) { return scalar(v), nil })
+	}
+	return out
+}
+func TestGateIndependentDeadlines(t *testing.T) {
+	fast, slow := testCheck(), testCheck()
+	fast.Name = "fast"
+	slow.Name = "slow"
+	fast.ErrorPolicy.RetryInterval = 10 * time.Second
+	slow.FailurePolicy.ReevaluationInterval = time.Minute
+	slow.FailurePolicy.ConsecutiveSuccesses = 2
+	g, q, _, req := engineFixture(t, fast, slow)
+	q.sequence = append([]func() (model.Value, error){func() (model.Value, error) { return nil, errors.New("unreachable") }}, sequence(1, 1, 1)...)
+	d := g.Evaluate(context.Background(), req)
+	require.True(t, d.ShouldPause)
+	require.Equal(t, 10*time.Second, d.RequeueAfter)
+	require.Len(t, q.calls, 4)
+	req.Now = req.Now.Add(10 * time.Second)
+	q.sequence = append(q.sequence, sequence(1, 1, 1)...)
+	d = g.Evaluate(context.Background(), req)
+	require.True(t, d.ShouldPause)
+	require.Len(t, q.calls, 7, "only the due check may query")
+	require.Contains(t, d.Reason, "consecutive successes")
+	require.Equal(t, fast.FailurePolicy.ReevaluationInterval, d.RequeueAfter)
+}
+func TestGateStateInvalidation(t *testing.T) {
+	for _, change := range []string{"policy generation", "policy recreation", "workload", "workload recreation", "rollout revision", "rollout step", "binding removal", "selector mismatch"} {
+		t.Run(change, func(t *testing.T) {
+			c := testCheck()
+			c.FailurePolicy.ConsecutiveSuccesses = 2
+			c.FailurePolicy.ReevaluationInterval = time.Minute
+			g, q, cfg, req := engineFixture(t, c)
+			q.sequence = sequence(1, 1, 1, 1, 1, 1)
+			require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+			switch change {
+			case "policy generation":
+				cfg.Generation++
+			case "policy recreation":
+				cfg.UID = "policy-2"
+			case "workload":
+				req.TargetName = "other"
+			case "rollout revision":
+				req.RolloutRevision = "revision-2"
+			case "workload recreation":
+				req.WorkloadUID = "workload-2"
+			case "rollout step":
+				req.RolloutStep = "step-2"
+			case "binding removal":
+				req.TargetAnnotations = nil
+				require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+				req.TargetAnnotations = map[string]string{config.RolloutHealthCheckAnnotationKey: "hc"}
+			case "selector mismatch":
+				req.TargetLabels = nil
+				require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+				req.TargetLabels = map[string]string{"rollout-group": "ingester"}
+			}
+			req.Now = req.Now.Add(time.Second)
+			d := g.Evaluate(context.Background(), req)
+			require.True(t, d.ShouldPause)
+			require.Contains(t, d.Reason, "have 1")
+			require.Len(t, q.calls, 6)
+		})
+	}
+}
+func TestGateErrorsBreakConsecutiveSuccesses(t *testing.T) {
+	c := testCheck()
+	c.FailurePolicy.ConsecutiveSuccesses = 2
+	c.FailurePolicy.ReevaluationInterval = time.Second
+	c.ErrorPolicy.RetryInterval = time.Second
+	g, q, _, req := engineFixture(t, c)
+	q.sequence = append(sequence(1, 1, 1), func() (model.Value, error) { return nil, errors.New("timeout") })
+	q.sequence = append(q.sequence, sequence(1, 1, 1)...)
+	for i := 0; i < 3; i++ {
+		require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+		req.Now = req.Now.Add(time.Second)
+	}
+	require.Len(t, q.calls, 7)
+}
+func TestGateAllDisabledDoesNotCreateClient(t *testing.T) {
+	c := testCheck()
+	c.Disabled = true
+	g, _, _, req := engineFixture(t, c)
+	g.evaluator.factory = func(string) (Querier, error) { t.Fatal("disabled checks must not create a client"); return nil, nil }
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Empty(t, g.progress)
+}
+func TestGateNoDataAndClientFailuresFollowPolicies(t *testing.T) {
+	for _, clientError := range []bool{false, true} {
+		c := testCheck()
+		c.NoDataPolicy = RetryPolicy{RetryInterval: time.Second, MaxAttempts: 2, ExhaustedAction: ActionWarn}
+		c.ErrorPolicy = c.NoDataPolicy
+		g, q, _, req := engineFixture(t, c)
+		q.sequence = []func() (model.Value, error){func() (model.Value, error) { return model.Vector{}, nil }, func() (model.Value, error) { return model.Vector{}, nil }}
+		if clientError {
+			g.evaluator.factory = func(string) (Querier, error) { return nil, errors.New("client error") }
+		}
+		d := g.Evaluate(context.Background(), req)
+		require.True(t, d.ShouldPause)
+		require.Equal(t, time.Second, d.RequeueAfter)
+		req.Now = req.Now.Add(time.Second)
+		d = g.Evaluate(context.Background(), req)
+		require.False(t, d.ShouldPause)
+		require.NotEmpty(t, d.Reason)
+	}
+}
+func TestGateSerializesConcurrentReconciles(t *testing.T) {
+	c := testCheck()
+	c.FailurePolicy.ReevaluationInterval = time.Minute
+	g, q, _, req := engineFixture(t, c)
+	q.sequence = sequence(1, 1, 1)
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); g.Evaluate(context.Background(), req) }()
+	}
+	wg.Wait()
+	require.Len(t, q.calls, 3)
+}
+func TestGateGroupMetricsAndEvents(t *testing.T) {
+	c := testCheck()
+	c.FailurePolicy.ReevaluationInterval = time.Minute
+	g, q, _, req := engineFixture(t, c)
+	reg := prometheus.NewRegistry()
+	g.metrics = NewMetrics(reg)
+	rec := record.NewFakeRecorder(10)
+	g.recorder = rec
+	q.sequence = sequence(1, 1, 0)
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Contains(t, <-rec.Events, eventBlocked)
+	bypass := req
+	bypass.TargetName = "another-workload"
+	bypass.TargetAnnotations = nil
+	require.False(t, g.Evaluate(context.Background(), bypass).ShouldPause)
+	require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues("ingester")))
+	g.Forget(req)
+	require.Equal(t, 0.0, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues("ingester")))
+	require.Empty(t, g.progress)
+}
+func TestScalarContract(t *testing.T) {
+	for _, value := range []model.Value{scalar(math.NaN()), model.Vector{}} {
+		v, err := valueToScalar(value)
+		require.NoError(t, err)
+		require.Nil(t, v)
+	}
+	for _, value := range []model.Value{scalar(math.Inf(1)), model.Vector{&model.Sample{Value: 1}}, model.Matrix{}} {
+		_, err := valueToScalar(value)
+		require.Error(t, err)
+	}
+	require.Equal(t, `namespace="ns",pod=~"a\\.b"`, buildTargetMatchers("ns", TargetPods{Names: []string{"a.b"}}))
+	require.Equal(t, `(-1) * (2)`, substituteSuccessQuery(`${current} * ${baseline}`, -1, 2))
+}
+func TestPrometheusHTTPQueries(t *testing.T) {
+	var times, queries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		times = append(times, r.Form.Get("time"))
+		queries = append(queries, r.Form.Get("query"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[2000,"1"]}}`))
+	}))
+	defer server.Close()
+	c := testCheck()
+	e := NewEvaluator(nil, nil, log.NewNopLogger())
+	resp := e.Evaluate(context.Background(), EvaluateRequest{Config: &Config{PrometheusURL: server.URL, Checks: []Check{c}}, Namespace: "ns", CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Now: time.Unix(2000, 0)})
+	require.Equal(t, ResultPass, resp.Results[c.Name])
+	require.Equal(t, []string{"2000", "1000", "2000"}, times)
+	require.Contains(t, queries[0], `pod=~"candidate"`)
+	require.Contains(t, queries[1], `pod=~"stable"`)
+}
+
+type contextQuerier struct{}
+
+func (contextQuerier) Query(ctx context.Context, _ string, _ time.Time) (model.Value, promv1.Warnings, error) {
+	<-ctx.Done()
+	return nil, nil, ctx.Err()
+}
+func TestQueryDeadline(t *testing.T) {
+	e := NewEvaluator(nil, nil, log.NewNopLogger())
+	c := testCheck()
+	c.QueryTimeout = time.Millisecond
+	_, result, _ := e.queryScalarOnce(context.Background(), contextQuerier{}, "query", time.Now(), "group", c, "current")
+	require.Equal(t, ResultError, result)
+}
+
+type warningQuerier struct{}
+
+func (warningQuerier) Query(context.Context, string, time.Time) (model.Value, promv1.Warnings, error) {
+	return scalar(1), promv1.Warnings{"partial response"}, nil
+}
+func TestUncertainQueryResults(t *testing.T) {
+	e := NewEvaluator(nil, nil, log.NewNopLogger())
+	c := testCheck()
+	_, result, _ := e.queryScalarOnce(context.Background(), warningQuerier{}, "query", time.Now(), "group", c, "current")
+	require.Equal(t, ResultError, result)
+	for _, value := range []float64{2, -1, math.Inf(1)} {
+		q := &fakeQuerier{sequence: sequence(1, 1, value)}
+		req := EvaluateRequest{Namespace: "ns", CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Now: time.Unix(2000, 0)}
+		result := e.evaluateCheck(context.Background(), q, c, "candidate", "stable", req)
+		require.Equal(t, ResultError, result.Result)
+	}
+}
+func TestInvalidTargetsDoNotQuery(t *testing.T) {
+	e := NewEvaluator(nil, nil, log.NewNopLogger())
+	c := testCheck()
+	for _, req := range []EvaluateRequest{
+		{Namespace: "ns", BaselineTime: time.Unix(1000, 0)},
+		{Namespace: "ns", CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}},
+	} {
+		q := &fakeQuerier{}
+		result := e.evaluateCheck(context.Background(), q, c, "candidate", "stable", req)
+		require.Contains(t, []EvaluationResult{ResultNoData, ResultError}, result.Result)
+		require.Empty(t, q.calls)
+	}
+}
+func TestGateDisabledPolicyActionAndBindingMetrics(t *testing.T) {
+	c := testCheck()
+	c.FailurePolicy.ExceededAction = ActionDisabled
+	g, q, cfg, req := engineFixture(t, c)
+	q.sequence = sequence(1, 1, 0)
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	g.metrics = NewMetrics(prometheus.NewRegistry())
+	req.TargetLabels = nil
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Misconfigured.WithLabelValues(req.RolloutGroup)))
+	req.TargetLabels = map[string]string{"rollout-group": "ingester"}
+	cfg.Checks[0].Disabled = true
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Zero(t, testutil.ToFloat64(g.metrics.Misconfigured.WithLabelValues(req.RolloutGroup)))
+}
+
+func TestGateRequiresExplicitIdentity(t *testing.T) {
+	for _, field := range []string{"namespace", "kind", "name", "uid", "revision", "step"} {
+		t.Run(field, func(t *testing.T) {
+			g, q, cfg, req := engineFixture(t, testCheck())
+			cfg.Namespace = ""
+			switch field {
+			case "namespace":
+				req.Namespace = ""
+			case "kind":
+				req.TargetKind = ""
+			case "name":
+				req.TargetName = ""
+			case "uid":
+				req.WorkloadUID = ""
+			case "revision":
+				req.RolloutRevision = ""
+			case "step":
+				req.RolloutStep = ""
+			}
+			d := g.Evaluate(context.Background(), req)
+			require.True(t, d.ShouldPause)
+			require.Contains(t, d.Reason, "are required")
+			require.Empty(t, q.calls)
+		})
+	}
+}
+func TestInvalidPolicyPausesUntilCorrectedOrDeleted(t *testing.T) {
+	g, q, _, req := engineFixture(t, testCheck())
+	cache := newConfigCache()
+	g.provider = cache
+	policy := observedPolicy()
+	policy.SetName("hc")
+	_, _, err := cache.addOrUpdateRaw(policy)
+	require.NoError(t, err)
+	invalid := policy.DeepCopy()
+	invalid.SetGeneration(2)
+	unstructured.RemoveNestedField(invalid.Object, "spec", "prometheusURL")
+	_, _, err = cache.addOrUpdateRaw(invalid)
+	require.Error(t, err)
+	d := g.Evaluate(context.Background(), req)
+	require.True(t, d.ShouldPause)
+	require.Contains(t, d.Reason, "is invalid")
+	require.Empty(t, q.calls)
+	// An older valid event must not overwrite the invalid newer version.
+	_, _, err = cache.addOrUpdateRaw(policy)
+	require.NoError(t, err)
+	d = g.Evaluate(context.Background(), req)
+	require.True(t, d.ShouldPause)
+	policy.SetGeneration(3)
+	_, _, err = cache.addOrUpdateRaw(policy)
+	require.NoError(t, err)
+	q.sequence = sequence(1, 1, 1)
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	invalid.SetGeneration(4)
+	_, _, err = cache.addOrUpdateRaw(invalid)
+	require.Error(t, err)
+	deleted, _ := cache.delete(string(invalid.GetUID()), 4, invalid.GetName())
+	require.True(t, deleted)
+	d = g.Evaluate(context.Background(), req)
+	require.False(t, d.ShouldPause)
+	require.Contains(t, d.Reason, "was not found")
+}
+
+type blockingEvaluation struct {
+	started, release chan struct{}
+	once             sync.Once
+}
+
+func (q *blockingEvaluation) Query(ctx context.Context, _ string, _ time.Time) (model.Value, promv1.Warnings, error) {
+	q.once.Do(func() { close(q.started) })
+	select {
+	case <-q.release:
+		return scalar(1), nil, nil
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+}
+func TestForgetSerializesWithEvaluation(t *testing.T) {
+	c := testCheck()
+	c.FailurePolicy.ConsecutiveSuccesses = 2
+	c.FailurePolicy.ReevaluationInterval = time.Minute
+	g, _, _, req := engineFixture(t, c)
+	q := &blockingEvaluation{started: make(chan struct{}), release: make(chan struct{})}
+	g.evaluator.factory = func(string) (Querier, error) { return q, nil }
+	evaluated := make(chan Decision, 1)
+	go func() { evaluated <- g.Evaluate(context.Background(), req) }()
+	<-q.started
+	forgotten := make(chan struct{})
+	go func() { g.Forget(req); close(forgotten) }()
+	select {
+	case <-forgotten:
+		t.Fatal("cleanup overtook in-flight evaluation")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(q.release)
+	require.True(t, (<-evaluated).ShouldPause)
+	<-forgotten
+	require.Empty(t, g.progress)
+	// A fresh call must start again at one success rather than inheriting state.
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+}
+
+func TestGateDiscardsResultsWhenPolicyChangesDuringQuery(t *testing.T) {
+	for _, change := range []string{"updated", "deleted", "invalid", "unready"} {
+		t.Run(change, func(t *testing.T) {
+			g, _, cfg, req := engineFixture(t, testCheck())
+			o := &Observer{cache: newConfigCache()}
+			_, _ = o.cache.addOrUpdate(cfg)
+			o.ready.Store(true)
+			g.provider = o
+			q := &blockingEvaluation{started: make(chan struct{}), release: make(chan struct{})}
+			g.evaluator.factory = func(string) (Querier, error) { return q, nil }
+			done := make(chan Decision, 1)
+			go func() { done <- g.Evaluate(context.Background(), req) }()
+			<-q.started
+			switch change {
+			case "updated":
+				next := *cfg
+				next.Generation++
+				_, _ = o.cache.addOrUpdate(&next)
+			case "deleted":
+				o.cache.delete(cfg.UID, cfg.Generation, cfg.Name)
+			case "invalid":
+				obj := observedPolicy()
+				obj.SetName(cfg.Name)
+				obj.SetGeneration(cfg.Generation + 1)
+				unstructured.RemoveNestedField(obj.Object, "spec", "prometheusURL")
+				_, _, err := o.cache.addOrUpdateRaw(obj)
+				require.Error(t, err)
+			case "unready":
+				o.ready.Store(false)
+			}
+			close(q.release)
+			select {
+			case decision := <-done:
+				require.True(t, decision.ShouldPause)
+				require.Contains(t, decision.Reason, "during evaluation")
+			case <-time.After(time.Second):
+				t.Fatal("evaluation did not finish")
+			}
+			require.Empty(t, g.progress, "obsolete results must not count as successes or failures")
+		})
+	}
+}
+
+func TestGateCancellationPreservesPolicyCounters(t *testing.T) {
+	c := testCheck()
+	c.FailurePolicy.ConsecutiveSuccesses = 2
+	g, q, cfg, req := engineFixture(t, c)
+	q.sequence = sequence(1, 1, 1)
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	key := progressKey(requestStateKey(req), cfg.Name, c.Name)
+	before := *g.progress[key]
+	req.Now = req.Now.Add(c.FailurePolicy.ReevaluationInterval)
+	blocked := &blockingEvaluation{started: make(chan struct{}), release: make(chan struct{})}
+	g.evaluator.factory = func(string) (Querier, error) { return blocked, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan Decision, 1)
+	go func() { done <- g.Evaluate(ctx, req) }()
+	<-blocked.started
+	cancel()
+	select {
+	case decision := <-done:
+		require.True(t, decision.ShouldPause)
+		require.Contains(t, decision.Reason, "interrupted")
+	case <-time.After(time.Second):
+		t.Fatal("canceled evaluation did not finish")
+	}
+	require.Equal(t, before, *g.progress[key], "cancellation must preserve prior success and retry state")
+}
+
+func TestGateCancellationWhileWaitingForLockSkipsQueries(t *testing.T) {
+	g, q, _, req := engineFixture(t, testCheck())
+	key := requestStateKey(req)
+	unlock := g.lockEvaluation(key)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan Decision, 1)
+	go func() { done <- g.Evaluate(ctx, req) }()
+	require.Eventually(t, func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.evaluationLocks[key].users == 2
+	}, time.Second, time.Millisecond)
+	cancel()
+	unlock()
+	select {
+	case decision := <-done:
+		require.True(t, decision.ShouldPause)
+		require.Contains(t, decision.Reason, "interrupted")
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter did not finish")
+	}
+	require.Empty(t, q.calls)
+	require.Empty(t, g.progress)
+}
