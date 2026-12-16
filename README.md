@@ -702,5 +702,10 @@ No watcher RBAC or rollout controller integration is introduced by this option.
 
 The `healthcheck` package defines parsed configuration, evaluator request/results,
 and workload-neutral gate request/decision types. Controllers supply candidate
-and stable pods, baseline time, and a state key scoped to workload identity and
-rollout revision. These types intentionally do not implement evaluation or gating.
+and stable pods, baseline time, and explicit workload identity: namespace, kind,
+name, `WorkloadUID`, `RolloutRevision`, and `RolloutStep`. All identity fields are
+required for a bound policy. The UID comes from the workload's `metadata.uid`;
+revision changes for each new rollout (including restarts and rollbacks); step
+changes with the candidate/stable pod sets or baseline timestamp and remains
+stable across retries. Rollout group and pod names are not substitutes for these
+fields. These types intentionally do not implement evaluation or gating.
