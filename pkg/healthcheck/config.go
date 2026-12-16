@@ -60,6 +60,7 @@ type Check struct {
 type Config struct {
 	Name          string
 	Namespace     string
+	UID           string
 	Generation    int64
 	Selector      labels.Selector
 	PrometheusURL string
@@ -86,6 +87,7 @@ func Parse(obj *unstructured.Unstructured) (*Config, error) {
 	cfg := &Config{
 		Name:       obj.GetName(),
 		Namespace:  obj.GetNamespace(),
+		UID:        string(obj.GetUID()),
 		Generation: obj.GetGeneration(),
 	}
 	var spec *struct {

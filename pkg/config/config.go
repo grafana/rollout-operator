@@ -66,3 +66,6 @@ const (
 	RolloutPausedAnnotationKey   = "grafana.com/rollout-paused"
 	RolloutPausedAnnotationValue = "true"
 )
+
+// RolloutHealthCheckAnnotationKey binds a workload to a namespaced health policy.
+const RolloutHealthCheckAnnotationKey = "grafana.com/rollout-health-check"
