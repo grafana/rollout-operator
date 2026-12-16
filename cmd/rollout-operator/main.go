@@ -661,6 +661,10 @@ func maybeStartTLSServer(ctx context.Context, cfg config, wireComponentConfig fu
 		return admission.ZoneAwarePdbValidatingWebhookHandler(ctx, l, ar)
 	}
 
+	healthCheckValidationFunc := func(ctx context.Context, l log.Logger, ar v1.AdmissionReview, _ *kubernetes.Clientset) *v1.AdmissionResponse {
+		return admission.RolloutHealthCheckValidatingWebhookHandler(ctx, l, ar)
+	}
+
 	tlsSrv, err := newTLSServer(cfg, logger, cert, metrics)
 	if err != nil {
 		fatal(fmt.Errorf("failed to create tls server: %w", err))
@@ -690,6 +694,7 @@ func maybeStartTLSServer(ctx context.Context, cfg config, wireComponentConfig fu
 	tlsSrv.Handle(admission.PrepareDownscaleWebhookPath, admission.Serve(prepDownscaleAdmitFunc, logger, prepareDownscaleKubeClient, webhookHandlerTimeout))
 	tlsSrv.Handle(zpdb.PodEvictionWebhookPath, admission.Serve(podEvictionFunc, logger, nil, webhookHandlerTimeout))
 	tlsSrv.Handle(admission.ZpdbValidatorWebhookPath, admission.Serve(zpdbValidationFunc, logger, nil, webhookHandlerTimeout))
+	tlsSrv.Handle(admission.RolloutHealthCheckValidatorWebhookPath, admission.Serve(healthCheckValidationFunc, logger, nil, webhookHandlerTimeout))
 	if err := tlsSrv.Start(); err != nil {
 		fatal(fmt.Errorf("failed to start tls server: %w", err))
 	}
