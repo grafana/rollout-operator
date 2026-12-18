@@ -26,10 +26,13 @@ import (
 	"go.uber.org/atomic"
 	v1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/metadata"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp" // Required to get the GCP auth provider working.
 	"k8s.io/client-go/rest"
@@ -37,11 +40,13 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
 	"github.com/grafana/rollout-operator/pkg/admission"
 	"github.com/grafana/rollout-operator/pkg/controller"
 	"github.com/grafana/rollout-operator/pkg/frontend"
+	"github.com/grafana/rollout-operator/pkg/healthcheck"
 	"github.com/grafana/rollout-operator/pkg/instrumentation"
 	"github.com/grafana/rollout-operator/pkg/status"
 	"github.com/grafana/rollout-operator/pkg/tlscert"
@@ -74,6 +79,7 @@ type config struct {
 	clusterValidationCfg clusterutil.ClusterValidationProtocolConfigForHTTP
 
 	watchReplicaTemplates bool
+	healthCheckEnabled    bool
 	allowMissingCRDs      bool
 
 	kubePodName                 string
@@ -119,6 +125,7 @@ func (cfg *config) register(fs *flag.FlagSet) {
 	fs.StringVar(&cfg.kubeNamespace, "kubernetes.namespace", "", "The Kubernetes namespace for which this operator is running.")
 	fs.DurationVar(&cfg.reconcileInterval, "reconcile.interval", 5*time.Second, "The minimum interval of reconciliation.")
 	fs.BoolVar(&cfg.allowMissingCRDs, "kubernetes.allow-missing-crds", false, "Allow startup without the ZPDB CRD or an enabled ReplicaTemplate watch. ZPDB protection is inactive until its CRD is available.")
+	fs.BoolVar(&cfg.healthCheckEnabled, "health-check.enabled", false, "Enable StatefulSet health checks. Requires RolloutHealthCheck CRD, list/watch permissions, and event create/patch permissions.")
 	fs.BoolVar(&cfg.watchReplicaTemplates, "replica-templates.watch-enabled", false, "Watch ReplicaTemplates for desired replica changes. Requires the CRD and namespace list/watch permissions.")
 	cfg.clusterValidationCfg.RegisterFlagsWithPrefix("server.cluster-validation.http.", fs)
 
@@ -228,6 +235,10 @@ func main() {
 	reg := prometheus.NewRegistry()
 	metrics := newMetrics(reg)
 	zpdbMetrics := zpdb.NewMetrics(reg)
+	var healthMetrics *healthcheck.Metrics
+	if cfg.healthCheckEnabled {
+		healthMetrics = healthcheck.NewMetrics(reg)
+	}
 
 	ready := atomic.NewBool(false)
 	restart := make(chan string)
@@ -358,7 +369,7 @@ func main() {
 	}()
 
 	err = runWithLeaderElection(ctx, coreKubeClient, cfg, identity, logger, ready, func(leaderCtx context.Context) {
-		runOperator(leaderCtx, cfg, wireComponentConfig, podHTTPClient, logger, coreKubeClient, dynamicClient, restMapper, scaleClient, restart, reg, metrics, zpdbMetrics, ready, statusReader)
+		runOperator(leaderCtx, cfg, wireComponentConfig, podHTTPClient, logger, coreKubeClient, dynamicClient, restMapper, scaleClient, restart, reg, metrics, zpdbMetrics, healthMetrics, ready, statusReader)
 	})
 	if err != nil {
 		fatal(err)
@@ -379,6 +390,7 @@ func runOperator(
 	reg *prometheus.Registry,
 	metrics *metrics,
 	zpdbMetrics *zpdb.Metrics,
+	healthMetrics *healthcheck.Metrics,
 	ready *atomic.Bool,
 	statusReader *status.Holder,
 ) {
@@ -455,6 +467,22 @@ func runOperator(
 	}
 	if cfg.watchReplicaTemplates {
 		c.WatchReplicaTemplates()
+	}
+	if cfg.healthCheckEnabled {
+		observer := healthcheck.NewObserver(dynamicClient, cfg.kubeNamespace, logger, healthMetrics)
+		defer stopOnCancel(ctx, observer.Stop)()
+		// Synchronization runs independently: unannotated workloads remain usable
+		// if the health-check API is unavailable, while bound transitions pause.
+		go func() {
+			if err := observer.Start(ctx); err != nil && ctx.Err() == nil {
+				level.Error(logger).Log("msg", "health-check observer failed", "err", err)
+			}
+		}()
+		broadcaster := record.NewBroadcaster(record.WithContext(ctx))
+		defer broadcaster.Shutdown()
+		broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: coreKubeClient.CoreV1().Events(cfg.kubeNamespace)})
+		recorder := broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "rollout-operator"})
+		c.SetHealthCheck(healthcheck.NewGate(observer, healthcheck.NewEvaluator(nil, healthMetrics, logger), healthMetrics, recorder, logger), healthMetrics)
 	}
 	defer stopOnCancel(ctx, c.Stop)()
 	if err := c.Init(); err != nil {

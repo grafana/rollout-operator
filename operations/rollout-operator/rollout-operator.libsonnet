@@ -28,7 +28,7 @@
 
   _config+:: {
     rollout_operator_enabled: true,
-    // Install the health-check API only after the webhook-capable image is deployed.
+    // Enable health-check API and StatefulSet gating after a supporting image is deployed.
     rollout_health_check_enabled: false,
     rollout_operator_leader_election_enabled: false,
 
@@ -80,6 +80,7 @@
 
   rollout_operator_args:: {
     'kubernetes.namespace': $._config.namespace,
+    [if $._config.rollout_health_check_enabled then 'health-check.enabled']: true,
     [if $._config.rollout_operator_replica_template_access_enabled then 'replica-templates.watch-enabled']: true,
     [if $._config.rollout_operator_leader_election_enabled then 'leader-election.enabled']: true,
     'use-zone-tracker': true,
@@ -146,6 +147,14 @@
         policyRule.withResources(['configmaps']) +
         policyRule.withVerbs(['get', 'update', 'create']),
       ] +
+      (if $._config.rollout_health_check_enabled then [
+         policyRule.withApiGroups($.rollout_health_check_custom_resource.spec.group) +
+         policyRule.withResources(['rollouthealthchecks']) +
+         policyRule.withVerbs(['get', 'list', 'watch']),
+         policyRule.withApiGroups('') +
+         policyRule.withResources(['events']) +
+         policyRule.withVerbs(['create', 'patch']),
+       ] else []) +
       (if $._config.rollout_operator_leader_election_enabled then [
          policyRule.withApiGroups('coordination.k8s.io') +
          policyRule.withResources(['leases']) +

@@ -24,6 +24,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 
+	"github.com/grafana/rollout-operator/pkg/healthcheck"
 	"github.com/grafana/rollout-operator/pkg/status"
 	"github.com/grafana/rollout-operator/pkg/zpdb"
 )
@@ -309,7 +310,7 @@ func TestLeaderElectionDisabledByDefault(t *testing.T) {
 }
 
 func TestOperatorCancellationDuringStartup(t *testing.T) {
-	for _, resource := range []string{"zoneawarepoddisruptionbudgets", "pods", "statefulsets"} {
+	for _, resource := range []string{"zoneawarepoddisruptionbudgets", "pods", "statefulsets", "rollouthealthchecks"} {
 		t.Run(resource, func(t *testing.T) {
 			blocked := make(chan struct{})
 			var once sync.Once
@@ -328,6 +329,9 @@ func TestOperatorCancellationDuringStartup(t *testing.T) {
 				if strings.HasSuffix(r.URL.Path, "/pods") {
 					kind, apiVersion = "PodList", "v1"
 				}
+				if strings.HasSuffix(r.URL.Path, "/statefulsets") {
+					kind, apiVersion = "StatefulSetList", "apps/v1"
+				}
 				_, _ = fmt.Fprintf(w, `{"apiVersion":%q,"kind":%q,"metadata":{"resourceVersion":"1"},"items":[]}`, apiVersion, kind)
 			}))
 			defer server.Close()
@@ -338,6 +342,7 @@ func TestOperatorCancellationDuringStartup(t *testing.T) {
 			dynamicClient, err := dynamic.NewForConfig(clientConfig)
 			require.NoError(t, err)
 			cfg := newValidConfig(t)
+			cfg.healthCheckEnabled = resource == "rollouthealthchecks"
 			reg := prometheus.NewRegistry()
 			ready := atomic.NewBool(false)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -345,7 +350,7 @@ func TestOperatorCancellationDuringStartup(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				done <- runWithLeaderElection(ctx, client, cfg, "", log.NewNopLogger(), ready, func(ctx context.Context) {
-					runOperator(ctx, cfg, func(string) *rest.Config { return clientConfig }, nil, log.NewNopLogger(), client, dynamicClient, nil, nil, nil, reg, nil, zpdb.NewMetrics(reg), ready, &status.Holder{})
+					runOperator(ctx, cfg, func(string) *rest.Config { return clientConfig }, nil, log.NewNopLogger(), client, dynamicClient, nil, nil, nil, reg, nil, zpdb.NewMetrics(reg), healthcheck.NewMetrics(reg), ready, &status.Holder{})
 				})
 			}()
 
@@ -353,6 +358,9 @@ func TestOperatorCancellationDuringStartup(t *testing.T) {
 			case <-blocked:
 			case <-time.After(5 * time.Second):
 				t.Fatal("startup did not reach the blocked informer")
+			}
+			if resource == "rollouthealthchecks" {
+				require.Eventually(t, ready.Load, 5*time.Second, 10*time.Millisecond, "unavailable health API must not block controller startup")
 			}
 			cancel()
 			select {

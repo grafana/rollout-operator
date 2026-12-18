@@ -8,4 +8,7 @@ assert webhook.rules[0].operations == ['CREATE', 'UPDATE'];
 assert webhook.rules[0].resources == ['rollouthealthchecks'];
 assert webhook.clientConfig.service.path == '/admission/rollout-health-check-validation';
 assert webhook.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] == 'default';
+assert manifests.rollout_operator_args['health-check.enabled'] == true;
+assert std.length(std.filter(function(rule) std.member(rule.resources, 'rollouthealthchecks') && rule.verbs == ['get', 'list', 'watch'], manifests.rollout_operator_role.rules)) == 1;
+assert std.length(std.filter(function(rule) std.member(rule.resources, 'events') && rule.verbs == ['create', 'patch'], manifests.rollout_operator_role.rules)) == 1;
 manifests

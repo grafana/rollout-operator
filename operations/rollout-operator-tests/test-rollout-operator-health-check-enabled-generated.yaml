@@ -360,6 +360,21 @@ rules:
 - apiGroups:
   - rollout-operator.grafana.com
   resources:
+  - rollouthealthchecks
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - rollout-operator.grafana.com
+  resources:
   - zoneawarepoddisruptionbudgets
   verbs:
   - get
@@ -453,6 +468,7 @@ spec:
     spec:
       containers:
       - args:
+        - -health-check.enabled=true
         - -kubernetes.namespace=default
         - -server-tls.enabled=true
         - -use-zone-tracker=true
