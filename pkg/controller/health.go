@@ -1,0 +1,414 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	v1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/grafana/rollout-operator/pkg/config"
+	"github.com/grafana/rollout-operator/pkg/healthcheck"
+	"github.com/grafana/rollout-operator/pkg/util"
+)
+
+const healthRolloutAnnotation = "grafana.com/rollout-health-check-started-at"
+
+// HealthGate evaluates a zone transition and releases its state when no longer needed.
+type HealthGate interface {
+	Evaluate(context.Context, healthcheck.Request) healthcheck.Decision
+	Forget(healthcheck.Request)
+}
+
+// SetHealthCheck enables optional health gating. Call before Init or Run.
+func (c *RolloutController) SetHealthCheck(gate HealthGate, metrics *healthcheck.Metrics) {
+	c.healthGate, c.healthMetrics = gate, metrics
+	c.healthRequests = make(map[string]healthcheck.Request)
+}
+
+// The first StatefulSet in name order stores the group's baseline before any pod
+// is deleted. Participants distinguish zones being updated from unchanged zones:
+// an unchanged zone's matching pods must not gate the first zone of a new rollout.
+// Desired pod versions exclude replica counts, so scaling cannot erase progress.
+// A completed rollout drops this record; a new rollout gets a fresh start time.
+type healthRollout struct {
+	Revision     string               `json:"revision"`
+	StartedAt    time.Time            `json:"startedAt"`
+	Participants map[types.UID]string `json:"participants"`
+	Authorized   map[types.UID]string `json:"authorized,omitempty"`
+	anchor       *v1.StatefulSet
+}
+
+func healthDigest(value interface{}) string {
+	data, _ := json.Marshal(value) // Inputs are JSON-compatible Kubernetes API values.
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func hasHealthBinding(sts *v1.StatefulSet) bool {
+	return strings.TrimSpace(sts.Annotations[config.RolloutHealthCheckAnnotationKey]) != ""
+}
+
+func (c *RolloutController) prepareHealthRollout(ctx context.Context, group string, sets []*v1.StatefulSet) (*healthRollout, error) {
+	if c.healthGate == nil || len(sets) == 0 {
+		return nil, nil
+	}
+	bound := false
+	for _, sts := range sets {
+		bound = bound || hasHealthBinding(sts)
+	}
+	if !bound {
+		c.forgetHealthGroup(group)
+		if sets[0].Annotations[healthRolloutAnnotation] != "" {
+			return nil, c.patchHealthRollout(ctx, sets[0], nil)
+		}
+		return nil, nil
+	}
+	var versions []string
+	participants := map[types.UID]string{}
+	versionsByUID := map[types.UID]string{}
+	allReady := true
+	for _, sts := range sets {
+		version := healthWorkloadVersion(sts)
+		versions = append(versions, version)
+		versionsByUID[sts.UID] = version
+		if sts.UID == "" || sts.Status.UpdateRevision == "" || sts.Status.ObservedGeneration < sts.Generation {
+			return nil, fmt.Errorf("waiting for observed StatefulSet revision for %s", sts.Name)
+		}
+		pods, err := c.healthPods(sts)
+		if err != nil {
+			return nil, err
+		}
+		if len(pods) < int(expectedReplicas(sts)) {
+			allReady = false
+		}
+		for _, pod := range pods {
+			if pod.Labels[v1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
+				participants[sts.UID] = version
+			}
+		}
+		if len(notRunningAndReady(pods)) > 0 {
+			allReady = false
+		}
+	}
+	sort.Strings(versions)
+	revision := healthDigest(versions)
+	anchor := sets[0] // The caller sorts sets before preparing the baseline.
+	if len(participants) == 0 && allReady {
+		c.forgetHealthGroup(group)
+		if anchor.Annotations[healthRolloutAnnotation] != "" {
+			if err := c.patchHealthRollout(ctx, anchor, nil); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	var baseline healthRollout
+	valid := json.Unmarshal([]byte(anchor.Annotations[healthRolloutAnnotation]), &baseline) == nil && !baseline.StartedAt.IsZero() && len(baseline.Participants) > 0
+	if !valid || baseline.Revision != revision {
+		c.forgetHealthGroup(group)
+		startedAt := time.Now().UTC()
+		authorized := map[types.UID]string{}
+		if valid {
+			// Desired versions can arrive one zone at a time. Retain participants
+			// whose desired version is unchanged, including a zone already rolled,
+			// so the next arriving update cannot masquerade as the first zone.
+			for uid, version := range baseline.Participants {
+				if versionsByUID[uid] == version {
+					participants[uid] = version
+					if approval := baseline.Authorized[uid]; approval != "" {
+						authorized[uid] = approval
+					}
+					startedAt = baseline.StartedAt
+				}
+			}
+		}
+		baseline = healthRollout{Revision: revision, StartedAt: startedAt, Participants: participants, Authorized: authorized}
+		if len(participants) == 0 {
+			// Only waiting for readiness; no transition can start.
+			return nil, nil
+		}
+		data, err := json.Marshal(baseline)
+		if err != nil {
+			return nil, err
+		}
+		value := string(data)
+		if err := c.patchHealthRollout(ctx, anchor, &value); err != nil {
+			return nil, err
+		}
+	}
+	// Forget a removed binding or workload even if readiness prevents reaching its gate.
+	if req, ok := c.healthRequests[group]; ok {
+		found := false
+		for _, sts := range sets {
+			if sts.UID == req.WorkloadUID && hasHealthBinding(sts) && req.RolloutRevision == baseline.Revision+"/"+baseline.StartedAt.Format(time.RFC3339Nano) {
+				found = true
+			}
+		}
+		if !found {
+			c.forgetHealthGroup(group)
+		}
+	}
+	baseline.anchor = anchor
+	return &baseline, nil
+}
+
+// Use the StatefulSet selector and controller UID, rather than assuming a pod
+// naming label. Informer objects are never modified.
+func (c *RolloutController) healthPods(sts *v1.StatefulSet) ([]*corev1.Pod, error) {
+	selector, err := metav1.LabelSelectorAsSelector(sts.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	if selector == nil {
+		selector = labels.Nothing()
+	}
+	pods, err := c.podLister.Pods(sts.Namespace).List(selector)
+	if err != nil {
+		return nil, err
+	}
+	owned := make([]*corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if owner := metav1.GetControllerOf(pod); owner != nil && owner.UID == sts.UID {
+			owned = append(owned, pod)
+		}
+	}
+	return owned, nil
+}
+
+func (c *RolloutController) patchHealthRollout(ctx context.Context, sts *v1.StatefulSet, value *string) error {
+	// ResourceVersion prevents recording a baseline against a concurrently changed
+	// spec; UID prevents writing it onto a recreated workload with the same name.
+	data, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
+		"uid": sts.UID, "resourceVersion": sts.ResourceVersion,
+		"annotations": map[string]*string{healthRolloutAnnotation: value},
+	}})
+	if err != nil {
+		return err
+	}
+	updated, err := c.kubeClient.AppsV1().StatefulSets(sts.Namespace).Patch(ctx, sts.Name, types.MergePatchType, data, metav1.PatchOptions{})
+	if err != nil {
+		return fmt.Errorf("persist health-check baseline for %s: %w", sts.Name, err)
+	}
+	// The caller owns a copy; retain the patch resourceVersion for subsequent status updates.
+	*sts = *updated
+	return nil
+}
+
+func (c *RolloutController) evaluateStatefulSetHealth(ctx context.Context, group string, sets []*v1.StatefulSet, next *v1.StatefulSet, baseline *healthRollout) (bool, error) {
+	if c.healthGate == nil || baseline == nil {
+		return false, nil
+	}
+	if baseline.Participants[next.UID] == "" {
+		return false, nil
+	}
+	var candidates, stable []*corev1.Pod
+	var nextOutdated int
+	var candidateIDs, stableIDs []string
+	for _, sts := range sets {
+		pods, err := c.healthPods(sts)
+		if err != nil {
+			return false, err
+		}
+		for _, pod := range pods {
+			candidate := baseline.Participants[sts.UID] != "" && pod.Labels[v1.ControllerRevisionHashLabelKey] == sts.Status.UpdateRevision
+			if sts.UID == next.UID && !candidate {
+				nextOutdated++
+			}
+			id := pod.Name + "/" + string(pod.UID)
+			if candidate {
+				candidates = append(candidates, pod)
+				candidateIDs = append(candidateIDs, id)
+			} else {
+				stable = append(stable, pod)
+				stableIDs = append(stableIDs, id)
+			}
+		}
+	}
+	// Only a persisted controller approval allows a zone to finish without
+	// another evaluation. A replacement pod at the desired revision is not approval.
+	approval := healthZoneApproval(next)
+	if nextOutdated == 0 || baseline.Authorized[next.UID] == approval {
+		if req, ok := c.healthRequests[group]; ok && req.WorkloadUID == next.UID {
+			c.forgetHealthGroup(group)
+		}
+		return false, nil
+	}
+	firstZone := len(baseline.Authorized) == 0 && len(candidates) == 0
+	if firstZone || !hasHealthBinding(next) {
+		return c.authorizeHealthZone(ctx, group, sets, next, baseline, append(candidates, stable...), approval)
+	}
+	sort.Strings(candidateIDs)
+	sort.Strings(stableIDs)
+	req := healthcheck.Request{
+		RolloutGroup: group, Namespace: next.Namespace, TargetKind: "StatefulSet", TargetName: next.Name,
+		WorkloadUID: next.UID, RolloutRevision: baseline.Revision + "/" + baseline.StartedAt.Format(time.RFC3339Nano),
+		RolloutStep:  healthDigest([][]string{{baseline.StartedAt.Format(time.RFC3339Nano)}, candidateIDs, stableIDs}),
+		TargetLabels: next.Labels, TargetAnnotations: next.Annotations, EventTarget: next,
+		CandidatePods: candidates, StablePods: stable, BaselineTime: baseline.StartedAt, Now: time.Now(),
+	}
+	if old, ok := c.healthRequests[group]; ok && (old.WorkloadUID != req.WorkloadUID || old.RolloutRevision != req.RolloutRevision || old.RolloutStep != req.RolloutStep) {
+		c.forgetHealthGroup(group)
+	}
+	c.healthRequests[group] = req
+	decision := c.healthGate.Evaluate(ctx, req)
+	// Prometheus queries can outlive changes to bindings, pause state, desired
+	// versions, group membership, and pods. Re-read them before accepting results.
+	fresh, err := c.healthInputsUnchanged(ctx, sets, baseline, append(candidates, stable...))
+	if err != nil || !fresh {
+		c.forgetHealthGroup(group)
+		c.scheduleHealthEvaluation(time.Second)
+		return true, err
+	}
+	after := decision.RequeueAfter
+	if after <= 0 && decision.ShouldPause {
+		after = c.reconcileInterval
+	}
+	c.scheduleHealthEvaluation(after)
+	if decision.ShouldPause {
+		return true, nil
+	}
+	return c.persistHealthAuthorization(ctx, next, baseline, approval)
+}
+
+func (c *RolloutController) forgetHealthGroup(group string) {
+	if req, ok := c.healthRequests[group]; ok {
+		c.healthGate.Forget(req)
+		delete(c.healthRequests, group)
+	}
+}
+
+func (c *RolloutController) forgetRemovedHealthGroups(groups map[string][]*v1.StatefulSet) {
+	for group := range c.healthRequests {
+		if _, ok := groups[group]; !ok {
+			c.forgetHealthGroup(group)
+			c.healthMetrics.DeleteGroup(group)
+		}
+	}
+	for group := range c.discoveredGroups {
+		if _, ok := groups[group]; !ok {
+			c.forgetHealthGroup(group)
+			c.healthMetrics.DeleteGroup(group)
+		}
+	}
+}
+
+// A scale changes Generation but not the desired pod version. UID separates
+// recreations; UpdateRevision and the pod template distinguish updates/rollbacks.
+func healthWorkloadVersion(sts *v1.StatefulSet) string {
+	return healthDigest([]interface{}{sts.UID, sts.Status.UpdateRevision, sts.Spec.Template})
+}
+
+func healthZoneApproval(sts *v1.StatefulSet) string {
+	return healthDigest([]interface{}{healthWorkloadVersion(sts), strings.TrimSpace(sts.Annotations[config.RolloutHealthCheckAnnotationKey]), sts.Labels})
+}
+
+func (c *RolloutController) scheduleHealthEvaluation(after time.Duration) {
+	if after <= 0 {
+		return
+	}
+	due := time.Now().Add(after)
+	if c.healthRequeueAt.IsZero() || due.Before(c.healthRequeueAt) {
+		c.healthRequeueAt = due
+	}
+}
+
+func (c *RolloutController) authorizeHealthZone(ctx context.Context, group string, sets []*v1.StatefulSet, next *v1.StatefulSet, baseline *healthRollout, pods []*corev1.Pod, approval string) (bool, error) {
+	fresh, err := c.healthInputsUnchanged(ctx, sets, baseline, pods)
+	if err != nil || !fresh {
+		c.forgetHealthGroup(group)
+		c.scheduleHealthEvaluation(time.Second)
+		return true, err
+	}
+	return c.persistHealthAuthorization(ctx, next, baseline, approval)
+}
+
+func (c *RolloutController) persistHealthAuthorization(ctx context.Context, next *v1.StatefulSet, baseline *healthRollout, approval string) (bool, error) {
+	if baseline.Authorized == nil {
+		baseline.Authorized = map[types.UID]string{}
+	}
+	baseline.Authorized[next.UID] = approval
+	data, err := json.Marshal(baseline)
+	if err != nil {
+		return true, err
+	}
+	value := string(data)
+	// Persist before deleting pods so a restart can distinguish an approved zone
+	// from one containing incidental replacement pods. Failure prevents deletion.
+	err = c.patchHealthRollout(ctx, baseline.anchor, &value)
+	return err != nil, err
+}
+
+// These reads are a freshness check, not an atomic transaction across resources.
+// The anchor patch also uses UID/resourceVersion preconditions, but another
+// object can still change between its read and a later pod deletion.
+func (c *RolloutController) healthInputsUnchanged(ctx context.Context, sets []*v1.StatefulSet, baseline *healthRollout, pods []*corev1.Pod) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	group := baseline.anchor.Labels[config.RolloutGroupLabelKey]
+	live, err := c.kubeClient.AppsV1().StatefulSets(baseline.anchor.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.Set{config.RolloutGroupLabelKey: group}.AsSelector().String()})
+	if err != nil {
+		return false, fmt.Errorf("refresh health-check workloads: %w", err)
+	}
+	expected := map[types.UID]string{}
+	for _, sts := range sets {
+		expected[sts.UID] = healthWorkloadInputs(sts)
+	}
+	if len(live.Items) != len(expected) {
+		return false, nil
+	}
+	selectors := map[types.UID]labels.Selector{}
+	for i := range live.Items {
+		sts := &live.Items[i]
+		if expected[sts.UID] != healthWorkloadInputs(sts) {
+			return false, nil
+		}
+		selector, err := metav1.LabelSelectorAsSelector(sts.Spec.Selector)
+		if err != nil {
+			return false, err
+		}
+		selectors[sts.UID] = selector
+		if sts.UID == baseline.anchor.UID {
+			// Status may have been updated earlier in this reconciliation. Use the
+			// current resourceVersion for the authorization patch after comparison.
+			baseline.anchor.ResourceVersion = sts.ResourceVersion
+		}
+	}
+	livePods, err := c.kubeClient.CoreV1().Pods(baseline.anchor.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, fmt.Errorf("refresh health-check pods: %w", err)
+	}
+	var owned []*corev1.Pod
+	for i := range livePods.Items {
+		pod := &livePods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil {
+			continue
+		}
+		if selector, ok := selectors[owner.UID]; ok && selector.Matches(labels.Set(pod.Labels)) {
+			owned = append(owned, pod)
+		}
+	}
+	return healthPodInputs(pods) == healthPodInputs(owned), nil
+}
+
+func healthWorkloadInputs(sts *v1.StatefulSet) string {
+	return healthDigest([]interface{}{sts.Name, sts.UID, sts.Generation, sts.Spec, sts.Labels, sts.Annotations, sts.Status.UpdateRevision, sts.Status.ObservedGeneration, sts.Status.Replicas, sts.Status.ReadyReplicas})
+}
+
+func healthPodInputs(pods []*corev1.Pod) string {
+	inputs := make([]string, 0, len(pods))
+	for _, pod := range pods {
+		inputs = append(inputs, healthDigest([]interface{}{pod.Name, pod.UID, pod.Labels, pod.OwnerReferences, pod.DeletionTimestamp, util.IsPodRunningAndReady(pod)}))
+	}
+	sort.Strings(inputs)
+	return healthDigest(inputs)
+}

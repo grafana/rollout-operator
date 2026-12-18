@@ -670,21 +670,22 @@ Both Deployments must use the same namespace, Lease name, and Service applicatio
 
 Depending on the failure scenario, the new leader may take time to start serving webhooks. During this window, `failurePolicy: Fail` ensures eviction and scale requests matching the configured webhooks are denied. See the [leader election runbook](docs/runbooks.md#leader-election-and-webhook-failover) for failover troubleshooting and kube-state-metrics Lease monitoring examples.
 
-## RolloutHealthCheck API (preparation)
+## RolloutHealthCheck
 
 `RolloutHealthCheck` is a namespaced configuration API for health checks shared by
 workload rollout controllers. The API provides schema validation and the
-`/admission/rollout-health-check-validation` admission endpoint. The operator does not yet
-wire health checks into rollout controllers.
+`/admission/rollout-health-check-validation` admission endpoint. Optional StatefulSet
+health gating checks updated zones before starting the next zone.
 
 See [the example](development/rollout-health-check-example.yaml) for the API.
 The policy requires a nonempty `selector.matchLabels`, an HTTP(S) `prometheusURL`,
 and at least one uniquely named check. The selector limits which workloads may
-use the policy. Workload binding and evaluation are implemented separately.
+use the policy. Bind each StatefulSet with the `grafana.com/rollout-health-check`
+annotation set to the policy name in the same namespace.
 
 Each `query` requires `${targetMatchers}` and `${range}`; each `successQuery`
 requires `${current}` and `${baseline}`. Unknown placeholders are rejected.
-The evaluator will require scalar query results and scalar 0/1 success results;
+The evaluator requires scalar query results and scalar 0/1 success results;
 admission validates configuration, not PromQL execution or endpoint availability.
 
 Defaults are 5m current and 10m baseline ranges, error retries every 10s and
@@ -698,7 +699,9 @@ The Jsonnet library installs the CRD and validating webhook only when
 `_config.rollout_health_check_enabled: true`, which requires webhooks enabled.
 Deploy an image serving the new endpoint before enabling this option. The webhook
 validates CREATE and UPDATE in the operator's namespace and fails closed.
-No watcher RBAC or rollout controller integration is introduced by this option.
+This option also enables `-health-check.enabled=true` and grants namespace-scoped
+policy read/watch and event create/patch permissions. With the flag disabled
+(the default), StatefulSet rollout behavior is unchanged.
 
 The `healthcheck` package defines parsed configuration, evaluator request/results,
 and workload-neutral gate request/decision types. Controllers supply candidate
@@ -710,6 +713,46 @@ changes with the candidate/stable pod sets or baseline timestamp and remains
 stable across retries. Rollout group and pod names are not substitutes for these
 fields. The reusable engine below implements evaluation and policy handling; workload
 controllers must call it explicitly.
+
+### StatefulSet zone progression
+
+Health gating applies to `OnDelete` StatefulSets in a rollout group. The first
+zone starts normally. Once its pods are updated and Ready, the next annotated
+zone's policy evaluates the updated pods as candidates and the remaining pods as
+the stable baseline. The controller persists each zone's approval before deleting
+pods, including the first zone. An approved zone can finish after a restart
+without another gate; an incidental replacement pod does not authorize a blocked
+zone. Existing readiness, manual-pause, and disruption-budget checks still apply.
+The last zone has no successor to gate. Unannotated StatefulSets retain their
+existing rollout behavior; annotate every zone to gate each transition.
+
+Before deleting pods, the controller records the group's rollout identity,
+start time, and participating StatefulSets in the
+`grafana.com/rollout-health-check-started-at` annotation on its first StatefulSet
+in name order. This controller-owned JSON value preserves the baseline across
+operator restarts. Workload UIDs and desired pod versions identify participants;
+replica-count changes preserve their progress. Rollbacks to a different desired
+version and workload recreations require new approval. Each completed rollout
+drops the record, so a subsequent rollout gets a fresh baseline. Pod UIDs identify
+each evaluation step. Unchanged
+zones remain stable and do not cause the first updated zone to be gated. The
+annotation and cached gate state are cleared after completion. Changing group
+membership or a desired pod version changes the evaluation identity. If desired
+versions arrive incrementally, the baseline and participants with unchanged
+desired versions are retained until the group completes.
+
+Failed checks pause zone progression and wake reconciliation at the policy's
+next deadline, even when it is shorter than `-reconcile.interval`. The observer
+starts asynchronously; while its cache is unavailable, bound transitions pause
+and unannotated workloads continue. Missing policies and selector mismatches
+bypass with misconfiguration events; invalid policies pause. Removing a binding
+bypasses that transition. Policy recovery is picked up on the next evaluation.
+After evaluation, the controller re-reads workload and pod inputs from the API.
+Changes to bindings, manual pause, desired versions, group membership, or pod
+identity/readiness discard the result and schedule a retry. These reads and the
+approval patch are not an atomic transaction across Kubernetes objects; another
+object can change between its read and a later pod deletion. This feature does
+not add an observation delay after pod readiness.
 
 ### Reusable health-check engine
 
