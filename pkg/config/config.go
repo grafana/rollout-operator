@@ -69,3 +69,21 @@ const (
 
 // RolloutHealthCheckAnnotationKey binds a workload to a namespaced health policy.
 const RolloutHealthCheckAnnotationKey = "grafana.com/rollout-health-check"
+
+// Phased Deployment rollout contract. Dependencies are Deployments in the same
+// namespace; a zone chain uses no dependencies for A, A for B, and B for C.
+const (
+	RolloutPhasedLabelKey            = "grafana.com/rollout-phased"
+	RolloutPhasedLabelValue          = "true"
+	RolloutDependenciesAnnotationKey = "grafana.com/rollout-depends-on"
+	// Use a fresh shared stamp for every rollout attempt, including rollback.
+	RolloutRevisionAnnotationKey    = "grafana.com/rollout-revision"
+	RolloutBypassUntilAnnotationKey = "grafana.com/rollout-bypass-until"
+
+	// Operator-owned state; admission preserves it across declarative updates.
+	RolloutDependencyPhaseAnnotationKey = "grafana.com/rollout-dependency-phase"
+	RolloutDependencyGateAnnotationKey  = "grafana.com/rollout-dependency-gate"
+	RolloutHadPausedAnnotationKey       = "grafana.com/rollout-had-paused"
+	RolloutDependencyPhaseWaiting       = "waiting"
+	RolloutDependencyPhaseComplete      = "complete"
+)

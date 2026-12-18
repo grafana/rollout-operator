@@ -796,6 +796,91 @@ duration, and blocked/misconfigured rollout groups. Group gauges remain set whil
 any tracked workload in that group is affected. `Metrics.DeleteGroup` removes
 series after the caller has forgotten all workloads in a deleted group.
 
-The package is not started from `main` yet and adds no workload controller hooks
-or watcher RBAC. Those are separate integration steps; installing the API alone
-does not enable health gating.
+The StatefulSet integration above starts this package when
+`-health-check.enabled=true`. Health gating for Deployment resources is a separate
+integration step; the primitives below do not activate it.
+
+## Phased Deployment rollout primitives (not activated)
+
+The `phased` package and the phased Deployment admission handler provide the
+contract for ordered rollout of separate zone Deployments. They are not wired
+into the operator: there is no registered endpoint, webhook configuration,
+Deployment controller, new RBAC, or runtime flag in this layer. Installing the
+current manifests does not activate this behavior. Controller wiring and health
+integration are separate steps.
+
+The intended ordering is **zone A → zone B → zone C**, without requiring another
+canary Deployment inside each zone. Every participating Deployment has the label
+`grafana.com/rollout-phased: "true"` and the same
+`grafana.com/rollout-revision` annotation for a rollout attempt:
+
+| Deployment | `grafana.com/rollout-depends-on` | Behavior once activated |
+| --- | --- | --- |
+| `zone-a` | Absent | Starts normally |
+| `zone-b` | `zone-a` | Held paused until its predecessor qualifies |
+| `zone-c` | `zone-b` | Held paused until its predecessor qualifies |
+
+Dependencies are comma-separated Deployment names in the **same namespace**.
+Whitespace and duplicates are normalized. Empty list entries, invalid names, and
+self-dependencies are rejected. All predecessors must opt in. Graph helpers
+report missing predecessors, nonparticipating predecessors, and reachable cycles
+(including cycles upstream of the requesting zone). Admission validates the
+local contract without API calls, so objects can be created in any order; the
+future controller must validate the graph before promotion.
+
+### Shared revision and readiness
+
+Assign a fresh shared revision to every rollout attempt, including rollback and
+restart. It is an explicit release identifier, not a Deployment's local
+ReplicaSet hash: zone-specific pod templates may differ. An opted-in pod-template
+change without a new shared revision is rejected. Changing only replicas does
+not reset a completed gate. Changing dependencies does require a new gate even
+if the revision is unchanged.
+
+Readiness helpers require the predecessor to have the intended shared revision,
+an observed generation, all desired replicas updated, Ready and Available, and
+no old, surplus, or reported terminating replicas. A paused predecessor is not
+ready for progression. These helpers do not query Prometheus or replace the
+future controller's graph and promotion checks.
+
+### Admission and pause ownership
+
+`NewPhasedDeploymentWebhook` constructs an admission handler for CREATE/UPDATE
+of `apps/v1` Deployments, excluding status and scale subresources. Once wired,
+it will set `spec.paused: true` on dependent zones and reapply that pause while
+the gate is waiting, including when a declarative client attempts to remove the
+operator's annotations. Unrelated annotations are preserved. Dry runs receive
+the same patch without writes or other side effects.
+
+The operator owns these annotations:
+
+- `grafana.com/rollout-dependency-gate`: fingerprint of the shared revision, pod
+  template and normalized dependency set.
+- `grafana.com/rollout-dependency-phase`: `waiting` or `complete`.
+- `grafana.com/rollout-had-paused`: whether a manual pause must be preserved when
+  the operator releases its gate.
+
+Runtime wiring must supply the controller's authenticated service-account
+username. Outside an active bypass, only that identity can change a persisted
+waiting gate to `complete`, and the completion must match the current gate. The controller should update
+completion and `spec.paused` together using a resourceVersion precondition.
+Ordinary manifest updates cannot forge completion. CREATE and initial opt-in
+cannot inherit completion supplied by a caller or copied from an older object.
+
+A pre-existing manual `spec.paused: true` is preserved across revision changes,
+promotion, bypass, and removal of dependencies or opt-in. While the operator
+already holds `spec.paused: true`, another write of the same value cannot express
+new manual-pause intent; the saved pre-gate intent is retained. Removing opt-in
+or dependencies is an explicit escape from ordering and releases only the pause
+imposed by the operator.
+
+`grafana.com/rollout-bypass-until` is an optional RFC3339 timestamp. A valid future
+time releases the operator-owned pause, preserving manual pause, and records
+`complete` for the current rollout identity. Expiry prevents new bypass approvals;
+it does not revoke an existing approval or pause that rollout again. Removing the
+bypass annotation also preserves an already approved identity. A new revision or
+changed dependency set after expiry faces normal gating. While the bypass is
+still active, it can authorize new rollout identities. Invalid timestamps are
+rejected. Approval is read from persisted state; caller-supplied completion on
+CREATE, recreation, or an unapproved update cannot use an expired bypass to skip
+the gate. The future controller must use the same semantics when handling bypass.
