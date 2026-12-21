@@ -92,10 +92,10 @@ jobs:
       - name: Install jb
         run: |
           set -euo pipefail
-          JSONNET_BUNDLER_VERSION="0.6.0"
+          JSONNET_BUNDLER_VERSION="0.6.1"
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # On version bumps, recompute via: curl -sL <url> | sha256sum
-          JSONNET_BUNDLER_SHA256="78e54afbbc3ff3e0942b1576b4992277df4f6beb64cddd58528a76f0cd70db54"
+          JSONNET_BUNDLER_SHA256="ae7ed05078a9ec163b3779458f758f052887df1d857b28e655d451059217c968"
           sudo curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /usr/local/bin/jb "https://github.com/jsonnet-bundler/jsonnet-bundler/releases/download/v${JSONNET_BUNDLER_VERSION}/jb-linux-amd64"
           echo "${JSONNET_BUNDLER_SHA256}  /usr/local/bin/jb" | sha256sum -c -
           sudo chmod a+x /usr/local/bin/jb
@@ -186,10 +186,10 @@ jobs:
       - name: Install jb
         run: |
           set -euo pipefail
-          JSONNET_BUNDLER_VERSION="0.6.0"
+          JSONNET_BUNDLER_VERSION="0.6.1"
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # On version bumps, recompute via: curl -sL <url> | sha256sum
-          JSONNET_BUNDLER_SHA256="78e54afbbc3ff3e0942b1576b4992277df4f6beb64cddd58528a76f0cd70db54"
+          JSONNET_BUNDLER_SHA256="ae7ed05078a9ec163b3779458f758f052887df1d857b28e655d451059217c968"
           sudo curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /usr/local/bin/jb "https://github.com/jsonnet-bundler/jsonnet-bundler/releases/download/v${JSONNET_BUNDLER_VERSION}/jb-linux-amd64"
           echo "${JSONNET_BUNDLER_SHA256}  /usr/local/bin/jb" | sha256sum -c -
           sudo chmod a+x /usr/local/bin/jb
