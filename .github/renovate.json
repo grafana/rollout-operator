@@ -24,11 +24,10 @@
         "description": "Update go-jsonnet",
         "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
-          "JSONNET_VERSION=\"(?<currentValue>[\\d.]+)\""
+          "JSONNET_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?JSONNET_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
         ],
         "depNameTemplate": "google/go-jsonnet",
-        "datasourceTemplate": "github-releases",
-        "extractVersionTemplate": "^v(?<version>.*)$"
+        "datasourceTemplate": "github-release-attachments"
       },
       {
         "customType": "regex",
@@ -55,22 +54,20 @@
         "description": "Update conftest",
         "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
-          "CONFTEST_VERSION=\"(?<currentValue>[\\d.]+)\""
+          "CONFTEST_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?CONFTEST_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
         ],
         "depNameTemplate": "open-policy-agent/conftest",
-        "datasourceTemplate": "github-releases",
-        "extractVersionTemplate": "^v(?<version>.*)$"
+        "datasourceTemplate": "github-release-attachments"
       },
       {
         "customType": "regex",
         "description": "Update misspell",
         "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
-          "MISSPELL_VERSION=\"(?<currentValue>[\\d.]+)\""
+          "MISSPELL_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?MISSPELL_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
         ],
         "depNameTemplate": "client9/misspell",
-        "datasourceTemplate": "github-releases",
-        "extractVersionTemplate": "^v(?<version>.*)$"
+        "datasourceTemplate": "github-release-attachments"
       },
       {
         "customType": "regex",
@@ -81,6 +78,16 @@
         ],
         "depNameTemplate": "prettier",
         "datasourceTemplate": "npm"
+      },
+      {
+        "customType": "regex",
+        "description": "Update crdify",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
+        "matchStrings": [
+          "sigs\\.k8s\\.io/crdify@(?<currentValue>v[\\d.]+)"
+        ],
+        "depNameTemplate": "kubernetes-sigs/crdify",
+        "datasourceTemplate": "github-releases"
       }
     ],
     "branchPrefix": "grafanarenovatebot/",
