@@ -11,8 +11,8 @@
     "customManagers": [
       {
         "customType": "regex",
-        "description": "Update kind image used in integration tests",
-        "managerFilePatterns": ["^integration/util_test\\.go$"],
+        "description": "Update kind node image",
+        "managerFilePatterns": ["integration/util_test.go"],
         "matchStrings": [
           "kindest/node:(?<currentValue>v[\\d.]+)"
         ],
@@ -21,54 +21,73 @@
       },
       {
         "customType": "regex",
-        "description": "Update Kubernetes version in test Tanka init",
-        "managerFilePatterns": ["^(integration/jsonnet-integration|operations/rollout-operator-tests)/build\\.sh$"],
+        "description": "Update go-jsonnet",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
-          "tk init --k8s=\"(?<currentValue>[\\d.]+)\""
-        ],
-        "depNameTemplate": "kubernetes",
-        "datasourceTemplate": "endoflife-date",
-        "versioningTemplate": "semver-coerced"
-      },
-      {
-        "customType": "regex",
-        "description": "Update go-jsonnet version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
-        "matchStrings": [
-          "JSONNET_VERSION=\"(?<currentValue>[\\d.]+)\""
+          "JSONNET_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?JSONNET_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
         ],
         "depNameTemplate": "google/go-jsonnet",
-        "datasourceTemplate": "github-releases"
+        "datasourceTemplate": "github-release-attachments"
       },
       {
         "customType": "regex",
-        "description": "Update conftest version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
+        "description": "Update Tanka",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
-          "CONFTEST_VERSION=\"(?<currentValue>[\\d.]+)\""
+          "TANKA_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?TANKA_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
+        ],
+        "depNameTemplate": "grafana/tanka",
+        "datasourceTemplate": "github-release-attachments"
+      },
+      {
+        "customType": "regex",
+        "description": "Update jsonnet-bundler",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
+        "matchStrings": [
+          "JSONNET_BUNDLER_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?JSONNET_BUNDLER_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
+        ],
+        "depNameTemplate": "jsonnet-bundler/jsonnet-bundler",
+        "datasourceTemplate": "github-release-attachments"
+      },
+      {
+        "customType": "regex",
+        "description": "Update conftest",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
+        "matchStrings": [
+          "CONFTEST_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?CONFTEST_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
         ],
         "depNameTemplate": "open-policy-agent/conftest",
-        "datasourceTemplate": "github-releases"
+        "datasourceTemplate": "github-release-attachments"
       },
       {
         "customType": "regex",
-        "description": "Update misspell version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
+        "description": "Update misspell",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
-          "MISSPELL_VERSION=\"(?<currentValue>[\\d.]+)\""
+          "MISSPELL_VERSION=\"(?<currentValue>v[\\d.]+)\"[\\s\\S]*?MISSPELL_SHA256=\"(?<currentDigest>[a-f0-9]{64})\""
         ],
         "depNameTemplate": "client9/misspell",
-        "datasourceTemplate": "github-releases"
+        "datasourceTemplate": "github-release-attachments"
       },
       {
         "customType": "regex",
-        "description": "Update prettier version in CI workflow",
-        "managerFilePatterns": ["^\\.github/workflows/ci\\.yaml$"],
+        "description": "Update prettier",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
         "matchStrings": [
           "PRETTIER_VERSION=\"(?<currentValue>[\\d.]+)\""
         ],
         "depNameTemplate": "prettier",
         "datasourceTemplate": "npm"
+      },
+      {
+        "customType": "regex",
+        "description": "Update crdify",
+        "managerFilePatterns": [".github/workflows/ci.yaml"],
+        "matchStrings": [
+          "sigs\\.k8s\\.io/crdify@(?<currentValue>v[\\d.]+)"
+        ],
+        "depNameTemplate": "kubernetes-sigs/crdify",
+        "datasourceTemplate": "github-releases"
       }
     ],
     "branchPrefix": "grafanarenovatebot/",
@@ -91,13 +110,6 @@
                 "github-actions"
             ],
             "groupName": "github actions"
-        },
-        {
-            "description": "Group all custom manager dependencies together to reduce noise",
-            "matchManagers": [
-                "custom.regex"
-            ],
-            "groupName": "custom manager dependencies"
         },
         {
             "description": "Disable Docker updates",
