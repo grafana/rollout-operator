@@ -85,9 +85,10 @@ jobs:
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # Renovate updates the version and hash together. To recompute manually: curl -sL <url> | sha256sum
           TANKA_SHA256="dd4bdf619b4e1fc61172c390b12f6a7503d9e936b957d69c8bcebbf7285e299c"
-          sudo curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /usr/local/bin/tk "https://github.com/grafana/tanka/releases/download/${TANKA_VERSION}/tk-linux-amd64"
-          echo "${TANKA_SHA256}  /usr/local/bin/tk" | sha256sum -c -
-          sudo chmod a+x /usr/local/bin/tk
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${tmp}/tk" "https://github.com/grafana/tanka/releases/download/${TANKA_VERSION}/tk-linux-amd64"
+          echo "${TANKA_SHA256}  ${tmp}/tk" | sha256sum -c -
+          sudo install -m 0755 "${tmp}/tk" /usr/local/bin/tk
       - name: Install jb
         run: |
           set -euo pipefail
@@ -95,9 +96,10 @@ jobs:
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # Renovate updates the version and hash together. To recompute manually: curl -sL <url> | sha256sum
           JSONNET_BUNDLER_SHA256="ae7ed05078a9ec163b3779458f758f052887df1d857b28e655d451059217c968"
-          sudo curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /usr/local/bin/jb "https://github.com/jsonnet-bundler/jsonnet-bundler/releases/download/${JSONNET_BUNDLER_VERSION}/jb-linux-amd64"
-          echo "${JSONNET_BUNDLER_SHA256}  /usr/local/bin/jb" | sha256sum -c -
-          sudo chmod a+x /usr/local/bin/jb
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${tmp}/jb" "https://github.com/jsonnet-bundler/jsonnet-bundler/releases/download/${JSONNET_BUNDLER_VERSION}/jb-linux-amd64"
+          echo "${JSONNET_BUNDLER_SHA256}  ${tmp}/jb" | sha256sum -c -
+          sudo install -m 0755 "${tmp}/jb" /usr/local/bin/jb
       - run: make build-image
       - run: make integration
 
@@ -177,9 +179,10 @@ jobs:
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # Renovate updates the version and hash together. To recompute manually: curl -sL <url> | sha256sum
           TANKA_SHA256="dd4bdf619b4e1fc61172c390b12f6a7503d9e936b957d69c8bcebbf7285e299c"
-          sudo curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /usr/local/bin/tk "https://github.com/grafana/tanka/releases/download/${TANKA_VERSION}/tk-linux-amd64"
-          echo "${TANKA_SHA256}  /usr/local/bin/tk" | sha256sum -c -
-          sudo chmod a+x /usr/local/bin/tk
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${tmp}/tk" "https://github.com/grafana/tanka/releases/download/${TANKA_VERSION}/tk-linux-amd64"
+          echo "${TANKA_SHA256}  ${tmp}/tk" | sha256sum -c -
+          sudo install -m 0755 "${tmp}/tk" /usr/local/bin/tk
       - name: Install jb
         run: |
           set -euo pipefail
@@ -187,9 +190,10 @@ jobs:
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # Renovate updates the version and hash together. To recompute manually: curl -sL <url> | sha256sum
           JSONNET_BUNDLER_SHA256="ae7ed05078a9ec163b3779458f758f052887df1d857b28e655d451059217c968"
-          sudo curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /usr/local/bin/jb "https://github.com/jsonnet-bundler/jsonnet-bundler/releases/download/${JSONNET_BUNDLER_VERSION}/jb-linux-amd64"
-          echo "${JSONNET_BUNDLER_SHA256}  /usr/local/bin/jb" | sha256sum -c -
-          sudo chmod a+x /usr/local/bin/jb
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${tmp}/jb" "https://github.com/jsonnet-bundler/jsonnet-bundler/releases/download/${JSONNET_BUNDLER_VERSION}/jb-linux-amd64"
+          echo "${JSONNET_BUNDLER_SHA256}  ${tmp}/jb" | sha256sum -c -
+          sudo install -m 0755 "${tmp}/jb" /usr/local/bin/jb
       - name: Install mixtool
         # Pinned: later commits add a go.mod replace directive, which `go install pkg@version` rejects.
         run: |
