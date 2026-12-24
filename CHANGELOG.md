@@ -2,6 +2,8 @@
 
 ## main / unreleased
 
+* [FEATURE] Add the opt-in RolloutHealthCheck API, configuration validation, and validating webhook. Health evaluation and rollout gating are not enabled yet.
+
 ## v0.43.0
 
 * [ENHANCEMENT] Updated dependencies, including: #555 #572 #573

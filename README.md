@@ -669,3 +669,43 @@ The webhook Service must select `rollout-operator.grafana.com/leader: "true"` in
 Both Deployments must use the same namespace, Lease name, and Service application labels. Leadership loss exits the process; a replacement waits for Lease expiration before taking over.
 
 Depending on the failure scenario, the new leader may take time to start serving webhooks. During this window, `failurePolicy: Fail` ensures eviction and scale requests matching the configured webhooks are denied. See the [leader election runbook](docs/runbooks.md#leader-election-and-webhook-failover) for failover troubleshooting and kube-state-metrics Lease monitoring examples.
+
+## RolloutHealthCheck API (preparation)
+
+`RolloutHealthCheck` is a namespaced configuration API for health checks shared by
+workload rollout controllers. This release adds schema validation and the
+`/admission/rollout-health-check-validation` admission endpoint. It does not yet
+query Prometheus or gate rollout progression.
+
+See [the example](development/rollout-health-check-example.yaml) for the API.
+The policy requires a nonempty `selector.matchLabels`, an HTTP(S) `prometheusURL`,
+and at least one uniquely named check. The selector limits which workloads may
+use the policy. Workload binding and evaluation are implemented separately.
+
+Each `query` requires `${targetMatchers}` and `${range}`; each `successQuery`
+requires `${current}` and `${baseline}`. Unknown placeholders are rejected.
+The evaluator will require scalar query results and scalar 0/1 success results;
+admission validates configuration, not PromQL execution or endpoint availability.
+
+Defaults are 5m current and 10m baseline ranges, error retries every 10s and
+no-data retries every 30s (three attempts each), and failure reevaluation every
+2m30s with three consecutive failures or one consecutive success. All policy
+actions default to `Pause`; `Warn` and `Disabled` are explicit alternatives.
+`disabled: true` skips an individual check. All configured durations must be
+positive Go duration strings and all attempt/consecutive counts at least one.
+
+The Jsonnet library installs the CRD and validating webhook only when
+`_config.rollout_health_check_enabled: true`, which requires webhooks enabled.
+Deploy an image serving the new endpoint before enabling this option. The webhook
+validates CREATE and UPDATE in the operator's namespace and fails closed.
+No watcher RBAC or rollout controller integration is introduced by this option.
+
+The `healthcheck` package defines parsed configuration, evaluator request/results,
+and workload-neutral gate request/decision types. Controllers supply candidate
+and stable pods, baseline time, and explicit workload identity: namespace, kind,
+name, `WorkloadUID`, `RolloutRevision`, and `RolloutStep`. All identity fields are
+required for a bound policy. The UID comes from the workload's `metadata.uid`;
+revision changes for each new rollout (including restarts and rollbacks); step
+changes with the candidate/stable pod sets or baseline timestamp and remains
+stable across retries. Rollout group and pod names are not substitutes for these
+fields. These types intentionally do not implement evaluation or gating.
