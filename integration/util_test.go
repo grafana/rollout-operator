@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	kindImage            string = "kindest/node:v1.35.1"
+	kindImage            string = "kindest/node:v1.37.0"
 	nodePortMockServiceA int32  = 30080 + iota
 	nodePortMockServiceB
 	nodePortMockServiceC
