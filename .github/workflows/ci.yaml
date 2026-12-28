@@ -164,9 +164,9 @@ jobs:
       - name: Install conftest
         run: |
           set -euo pipefail
-          CONFTEST_VERSION="v0.62.0"
+          CONFTEST_VERSION="v0.71.1"
           # Renovate updates the version and hash together. To recompute manually: curl -sL <url> | sha256sum
-          CONFTEST_SHA256="284231908e4cf66d156e5577c3eee2f67d9f2edf2521fa2309e0df1969f871e5"
+          CONFTEST_SHA256="c3f6b2a753bd56e377a1e51a95ae3e057f926f2e9139f7d5b5dfbbaf810f7985"
           asset="conftest_${CONFTEST_VERSION#v}_Linux_x86_64.tar.gz"
           tmp="$(mktemp -d)"
           curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${tmp}/${asset}" "https://github.com/open-policy-agent/conftest/releases/download/${CONFTEST_VERSION}/${asset}"
