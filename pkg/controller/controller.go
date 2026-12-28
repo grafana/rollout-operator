@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/grafana/rollout-operator/pkg/config"
+	"github.com/grafana/rollout-operator/pkg/healthcheck"
 	"github.com/grafana/rollout-operator/pkg/instrumentation"
 	"github.com/grafana/rollout-operator/pkg/util"
 	"github.com/grafana/rollout-operator/pkg/zpdb"
@@ -76,6 +77,11 @@ type RolloutController struct {
 	onReplicaTemplateDiscovered  func()
 
 	zpdbController ZPDBEvictionController
+
+	healthGate      HealthGate
+	healthMetrics   *healthcheck.Metrics
+	healthRequests  map[string]healthcheck.Request
+	healthRequeueAt time.Time
 
 	// This bool is true if we should trigger a reconcile.
 	shouldReconcile atomic.Bool
@@ -323,11 +329,13 @@ func (c *RolloutController) onDeleted(obj interface{}) {
 			"generation", sts.Generation,
 		)
 	}
+	c.enqueueReconcile()
 }
 
 // Run runs the controller and blocks until Stop() is called.
 func (c *RolloutController) Run() {
-	ctx := context.Background()
+	ctx := c.observerCtx
+	defer c.forgetRemovedHealthGroups(nil)
 
 	for {
 		if c.shouldReconcile.CompareAndSwap(true, false) {
@@ -339,11 +347,22 @@ func (c *RolloutController) Run() {
 			}
 		}
 
+		wait := c.reconcileInterval
+		if !c.healthRequeueAt.IsZero() {
+			wait = min(wait, max(0, time.Until(c.healthRequeueAt)))
+		}
+		timer := time.NewTimer(wait)
 		select {
-		case <-c.stopCh:
+		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(c.reconcileInterval):
-			// Throttle before checking again if we should reconcile.
+		case <-c.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+			if !c.healthRequeueAt.IsZero() && !time.Now().Before(c.healthRequeueAt) {
+				c.enqueueReconcile()
+			}
 		}
 	}
 }
@@ -370,8 +389,11 @@ func (c *RolloutController) reconcile(ctx context.Context) error {
 		return err
 	}
 
+	c.healthRequeueAt = time.Time{}
+
 	// Group statefulsets by the rollout group label. Each group will be reconciled independently.
 	groups := util.GroupStatefulSetsByLabel(sets, config.RolloutGroupLabelKey)
+	c.forgetRemovedHealthGroups(groups)
 	var reconcileErrs error
 	for groupName, groupSets := range groups {
 		if err := c.reconcileStatefulSetsGroup(ctx, groupName, groupSets); err != nil {
@@ -429,6 +451,11 @@ func (c *RolloutController) reconcileStatefulSetsGroup(ctx context.Context, grou
 		}
 	}
 
+	baseline, err := c.prepareHealthRollout(ctx, groupName, sets)
+	if err != nil {
+		return err
+	}
+
 	// Find StatefulSets with some not-Ready pods.
 	notReadySets := make([]*v1.StatefulSet, 0, len(sets))
 	for _, sts := range sets {
@@ -467,7 +494,15 @@ func (c *RolloutController) reconcileStatefulSetsGroup(ctx context.Context, grou
 			continue
 		}
 
-		ongoing, err := c.updateStatefulSetPods(ctx, sts)
+		pause, err := c.evaluateStatefulSetHealth(ctx, groupName, sets, sts, baseline)
+		if err != nil {
+			return err
+		}
+		if pause {
+			return nil
+		}
+
+		ongoing, err := c.updateStatefulSetPods(ctx, sts, func() error { return c.captureHealthZone(ctx, groupName, sets, sts, baseline) })
 		if err != nil {
 			// Do not continue with other StatefulSets because this StatefulSet
 			// is expected to be successfully updated before proceeding.
@@ -665,7 +700,7 @@ func (c *RolloutController) listPods(sel labels.Selector) ([]*corev1.Pod, error)
 	return pods, nil
 }
 
-func (c *RolloutController) updateStatefulSetPods(ctx context.Context, sts *v1.StatefulSet) (bool, error) {
+func (c *RolloutController) updateStatefulSetPods(ctx context.Context, sts *v1.StatefulSet, beforeDelete func() error) (bool, error) {
 	level.Debug(c.logger).Log("msg", "reconciling StatefulSet", "statefulset", sts.Name)
 
 	podsToUpdate, err := c.podsNotMatchingUpdateRevision(sts)
@@ -769,8 +804,17 @@ func (c *RolloutController) updateStatefulSetPods(ctx context.Context, sts *v1.S
 				continue
 			}
 
+			if beforeDelete != nil {
+				if err := beforeDelete(); err != nil {
+					return false, err
+				}
+			}
 			level.Info(c.logger).Log("msg", "terminating pod (does not violate any relevant ZPDBs)", "pod", pod.Name)
-			if err := c.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+			deleteOptions := metav1.DeleteOptions{}
+			if pod.UID != "" {
+				deleteOptions.Preconditions = &metav1.Preconditions{UID: &pod.UID}
+			}
+			if err := c.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, deleteOptions); err != nil {
 				return false, fmt.Errorf("failed to delete pod %s: %w", pod.Name, err)
 			}
 		}
