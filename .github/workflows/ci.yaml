@@ -230,7 +230,7 @@ jobs:
       - name: Install prettier
         run: |
           set -euo pipefail
-          PRETTIER_VERSION="3.8.3"
+          PRETTIER_VERSION="3.10.3"
           sudo npm install --global --ignore-scripts --no-audit --no-fund "prettier@${PRETTIER_VERSION}"
       - name: Check doc lint
         run: make doc-lint
