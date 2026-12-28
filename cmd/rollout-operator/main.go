@@ -78,9 +78,11 @@ type config struct {
 	reconcileInterval    time.Duration
 	clusterValidationCfg clusterutil.ClusterValidationProtocolConfigForHTTP
 
-	watchReplicaTemplates bool
-	healthCheckEnabled    bool
-	allowMissingCRDs      bool
+	watchReplicaTemplates          bool
+	healthCheckEnabled             bool
+	phasedDeploymentsEnabled       bool
+	phasedControllerServiceAccount string
+	allowMissingCRDs               bool
 
 	kubePodName                 string
 	leaderElectionEnabled       bool
@@ -125,6 +127,8 @@ func (cfg *config) register(fs *flag.FlagSet) {
 	fs.StringVar(&cfg.kubeNamespace, "kubernetes.namespace", "", "The Kubernetes namespace for which this operator is running.")
 	fs.DurationVar(&cfg.reconcileInterval, "reconcile.interval", 5*time.Second, "The minimum interval of reconciliation.")
 	fs.BoolVar(&cfg.allowMissingCRDs, "kubernetes.allow-missing-crds", false, "Allow startup without the ZPDB CRD or an enabled ReplicaTemplate watch. ZPDB protection is inactive until its CRD is available.")
+	fs.BoolVar(&cfg.phasedDeploymentsEnabled, "phased-deployments.enabled", false, "Enable ordered Deployment rollouts. Requires TLS admission and Deployment get/list/watch/patch permissions.")
+	fs.StringVar(&cfg.phasedControllerServiceAccount, "phased-deployments.controller-service-account", "rollout-operator", "Service account used by this operator; only its authenticated username may complete Deployment gates.")
 	fs.BoolVar(&cfg.healthCheckEnabled, "health-check.enabled", false, "Enable StatefulSet health checks. Requires RolloutHealthCheck CRD, list/watch permissions, and event create/patch permissions.")
 	fs.BoolVar(&cfg.watchReplicaTemplates, "replica-templates.watch-enabled", false, "Watch ReplicaTemplates for desired replica changes. Requires the CRD and namespace list/watch permissions.")
 	cfg.clusterValidationCfg.RegisterFlagsWithPrefix("server.cluster-validation.http.", fs)
@@ -167,6 +171,9 @@ func warnDeprecatedFlags(fs *flag.FlagSet, logger log.Logger) {
 
 func (cfg config) validate() error {
 	// Validate CLI flags.
+	if cfg.phasedDeploymentsEnabled && (!cfg.serverTLSEnabled || cfg.phasedControllerServiceAccount == "" || cfg.reconcileInterval <= 0) {
+		return errors.New("phased Deployments require TLS, a controller service account, and a positive reconcile interval")
+	}
 	if cfg.kubeClusterDomain == "" {
 		return errors.New("-kubernetes.cluster-domain cannot be an empty string")
 	}
@@ -468,6 +475,24 @@ func runOperator(
 	if cfg.watchReplicaTemplates {
 		c.WatchReplicaTemplates()
 	}
+	var recorder record.EventRecorder
+	if cfg.healthCheckEnabled || cfg.phasedDeploymentsEnabled {
+		broadcaster := record.NewBroadcaster(record.WithContext(ctx))
+		defer broadcaster.Shutdown()
+		broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: coreKubeClient.CoreV1().Events(cfg.kubeNamespace)})
+		recorder = broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "rollout-operator"})
+	}
+	if cfg.phasedDeploymentsEnabled {
+		phasedController := controller.NewPhasedDeploymentController(coreKubeClient, cfg.kubeNamespace, cfg.reconcileInterval, reg, recorder, logger)
+		stop, err := phasedController.Start(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			fatal(err)
+		}
+		defer stop()
+	}
 	if cfg.healthCheckEnabled {
 		observer := healthcheck.NewObserver(dynamicClient, cfg.kubeNamespace, logger, healthMetrics)
 		defer stopOnCancel(ctx, observer.Stop)()
@@ -478,10 +503,6 @@ func runOperator(
 				level.Error(logger).Log("msg", "health-check observer failed", "err", err)
 			}
 		}()
-		broadcaster := record.NewBroadcaster(record.WithContext(ctx))
-		defer broadcaster.Shutdown()
-		broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: coreKubeClient.CoreV1().Events(cfg.kubeNamespace)})
-		recorder := broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "rollout-operator"})
 		c.SetHealthCheck(healthcheck.NewGate(observer, healthcheck.NewEvaluator(nil, healthMetrics, logger), healthMetrics, recorder, logger), healthMetrics)
 	}
 	defer stopOnCancel(ctx, c.Stop)()
@@ -718,6 +739,13 @@ func maybeStartTLSServer(ctx context.Context, cfg config, wireComponentConfig fu
 	tlsSrv.Handle(admission.PrepareDownscaleWebhookPath, admission.Serve(prepDownscaleAdmitFunc, logger, prepareDownscaleKubeClient, webhookHandlerTimeout))
 	tlsSrv.Handle(zpdb.PodEvictionWebhookPath, admission.Serve(podEvictionFunc, logger, nil, webhookHandlerTimeout))
 	tlsSrv.Handle(admission.ZpdbValidatorWebhookPath, admission.Serve(zpdbValidationFunc, logger, nil, webhookHandlerTimeout))
+	if cfg.phasedDeploymentsEnabled {
+		handler, err := admission.NewPhasedDeploymentWebhook("system:serviceaccount:" + cfg.kubeNamespace + ":" + cfg.phasedControllerServiceAccount)
+		if err != nil {
+			return err
+		}
+		tlsSrv.Handle(admission.PhasedDeploymentWebhookPath, admission.Serve(handler, logger, nil, webhookHandlerTimeout))
+	}
 	if err := tlsSrv.Start(); err != nil {
 		fatal(fmt.Errorf("failed to start tls server: %w", err))
 	}

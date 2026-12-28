@@ -310,7 +310,7 @@ func TestLeaderElectionDisabledByDefault(t *testing.T) {
 }
 
 func TestOperatorCancellationDuringStartup(t *testing.T) {
-	for _, resource := range []string{"zoneawarepoddisruptionbudgets", "pods", "statefulsets", "rollouthealthchecks"} {
+	for _, resource := range []string{"zoneawarepoddisruptionbudgets", "pods", "statefulsets", "rollouthealthchecks", "deployments"} {
 		t.Run(resource, func(t *testing.T) {
 			blocked := make(chan struct{})
 			var once sync.Once
@@ -343,6 +343,7 @@ func TestOperatorCancellationDuringStartup(t *testing.T) {
 			require.NoError(t, err)
 			cfg := newValidConfig(t)
 			cfg.healthCheckEnabled = resource == "rollouthealthchecks"
+			cfg.phasedDeploymentsEnabled = resource == "deployments"
 			reg := prometheus.NewRegistry()
 			ready := atomic.NewBool(false)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -372,4 +373,18 @@ func TestOperatorCancellationDuringStartup(t *testing.T) {
 			require.False(t, ready.Load())
 		})
 	}
+}
+
+func TestConfigPhasedDeployments(t *testing.T) {
+	cfg := newValidConfig(t)
+	require.False(t, cfg.phasedDeploymentsEnabled)
+	cfg.phasedDeploymentsEnabled = true
+	require.ErrorContains(t, cfg.validate(), "require TLS")
+	cfg.serverTLSEnabled = true
+	require.NoError(t, cfg.validate())
+	cfg.phasedControllerServiceAccount = ""
+	require.Error(t, cfg.validate())
+	cfg.phasedControllerServiceAccount = "rollout-operator"
+	cfg.reconcileInterval = 0
+	require.Error(t, cfg.validate())
 }

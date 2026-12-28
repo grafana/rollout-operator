@@ -31,6 +31,7 @@
     // Install the RolloutHealthCheck CRD and enable StatefulSet health gating.
     // Deploy an operator image that supports health checks before you set this option.
     rollout_health_check_enabled: false,
+    rollout_phased_deployments_enabled: false,
     rollout_operator_leader_election_enabled: false,
 
     // Configure the rollout operator to accept webhook requests made as part of scaling
@@ -67,6 +68,8 @@
   assert !$._config.ignore_rollout_operator_zpdb_validation_webhook_failures || $._config.rollout_operator_webhooks_enabled : 'ignore_rollout_operator_zpdb_validation_webhook_failures requires rollout_operator_webhooks_enabled=true',
   assert !$._config.replica_template_custom_resource_definition_enabled || $._config.rollout_operator_webhooks_enabled : 'replica_template_custom_resource_definition_enabled requires rollout_operator_webhooks_enabled=true',
 
+  assert !$._config.rollout_phased_deployments_enabled || $._config.rollout_operator_webhooks_enabled : 'rollout_phased_deployments_enabled requires rollout_operator_webhooks_enabled=true',
+
   rollout_health_check_custom_resource: if !$._config.rollout_health_check_enabled then null else std.parseYaml(importstr 'crds/rollout-health-check.yaml'),
 
   local enableWebhooks = $._config.rollout_operator_replica_template_access_enabled || $._config.rollout_operator_webhooks_enabled,
@@ -79,6 +82,7 @@
 
   rollout_operator_args:: {
     'kubernetes.namespace': $._config.namespace,
+    [if $._config.rollout_phased_deployments_enabled then 'phased-deployments.enabled']: true,
     [if $._config.rollout_health_check_enabled then 'health-check.enabled']: true,
     [if $._config.rollout_operator_replica_template_access_enabled then 'replica-templates.watch-enabled']: true,
     [if $._config.rollout_operator_leader_election_enabled then 'leader-election.enabled']: true,
@@ -150,6 +154,13 @@
          policyRule.withApiGroups($.rollout_health_check_custom_resource.spec.group) +
          policyRule.withResources(['rollouthealthchecks']) +
          policyRule.withVerbs(['get', 'list', 'watch']),
+       ] else []) +
+      (if $._config.rollout_phased_deployments_enabled then [
+         policyRule.withApiGroups('apps') +
+         policyRule.withResources(['deployments']) +
+         policyRule.withVerbs(['get', 'list', 'watch', 'patch']),
+       ] else []) +
+      (if $._config.rollout_health_check_enabled || $._config.rollout_phased_deployments_enabled then [
          policyRule.withApiGroups('') +
          policyRule.withResources(['events']) +
          policyRule.withVerbs(['create', 'patch']),
@@ -232,6 +243,45 @@
       name: 'rollout-operator',
       namespace: $._config.namespace,
     }),
+
+  rollout_phased_deployment_webhook: if !$._config.rollout_phased_deployments_enabled then null else
+    mutatingWebhookConfiguration.new('phased-deployment-%s' % $._config.namespace) +
+    mutatingWebhookConfiguration.mixin.metadata.withLabels({
+      'grafana.com/namespace': $._config.namespace,
+      'grafana.com/inject-rollout-operator-ca': 'true',
+    }) +
+    mutatingWebhookConfiguration.withWebhooksMixin([
+      mutatingWebhook.withName('phased-deployment-%s.grafana.com' % $._config.namespace)
+      + mutatingWebhook.withAdmissionReviewVersions(['v1'])
+      + mutatingWebhook.withFailurePolicy('Fail')
+      + mutatingWebhook.withSideEffects('None')
+      + mutatingWebhook.withRulesMixin([
+        {
+          apiGroups: ['apps'],
+          apiVersions: ['v1'],
+          operations: ['CREATE', 'UPDATE'],
+          resources: ['deployments'],
+          scope: 'Namespaced',
+        },
+      ])
+      + {
+        reinvocationPolicy: 'IfNeeded',
+        objectSelector: { matchLabels: { 'grafana.com/rollout-phased': 'true' } },
+        namespaceSelector: {
+          matchLabels: {
+            'kubernetes.io/metadata.name': $._config.namespace,
+          },
+        },
+        clientConfig: {
+          service: {
+            name: 'rollout-operator',
+            namespace: $._config.namespace,
+            path: '/admission/phased-deployment',
+            port: 443,
+          },
+        },
+      },
+    ]),
 
   zpdb_validation_webhook: if !enableWebhooks then null else
     validatingWebhookConfiguration.new('zpdb-validation-%s' % $._config.namespace) +
