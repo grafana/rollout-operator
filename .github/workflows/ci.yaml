@@ -81,10 +81,10 @@ jobs:
       - name: Install tk
         run: |
           set -euo pipefail
-          TANKA_VERSION="v0.34.1"
+          TANKA_VERSION="v0.40.2"
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # Renovate updates the version and hash together. To recompute manually: curl -sL <url> | sha256sum
-          TANKA_SHA256="dd4bdf619b4e1fc61172c390b12f6a7503d9e936b957d69c8bcebbf7285e299c"
+          TANKA_SHA256="3bbd273335d96b681659b6668f44a5acd96b74c6535f789685a6b2eecb2d4d97"
           tmp="$(mktemp -d)"
           curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${tmp}/tk" "https://github.com/grafana/tanka/releases/download/${TANKA_VERSION}/tk-linux-amd64"
           echo "${TANKA_SHA256}  ${tmp}/tk" | sha256sum -c -
@@ -175,10 +175,10 @@ jobs:
       - name: Install tk
         run: |
           set -euo pipefail
-          TANKA_VERSION="v0.34.1"
+          TANKA_VERSION="v0.40.2"
           # Upstream does not publish a checksum manifest; verify against pinned hash.
           # Renovate updates the version and hash together. To recompute manually: curl -sL <url> | sha256sum
-          TANKA_SHA256="dd4bdf619b4e1fc61172c390b12f6a7503d9e936b957d69c8bcebbf7285e299c"
+          TANKA_SHA256="3bbd273335d96b681659b6668f44a5acd96b74c6535f789685a6b2eecb2d4d97"
           tmp="$(mktemp -d)"
           curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${tmp}/tk" "https://github.com/grafana/tanka/releases/download/${TANKA_VERSION}/tk-linux-amd64"
           echo "${TANKA_SHA256}  ${tmp}/tk" | sha256sum -c -
