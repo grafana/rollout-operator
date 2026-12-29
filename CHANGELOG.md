@@ -38,6 +38,21 @@
 * [ENHANCEMENT] Add `rollout_operator_zpdb_config_observer_ready` metric and `ZpdbConfigObserverNotReady` alert, reporting whether the ZPDB config observer can access ZPDBs and has synced. The alert is disabled by default; enable it with the mixin option `rollout_operator_zpdb_config_observer_alert_enabled: true`. #530
 * [ENHANCEMENT] Add `rollout_operator_replica_template_observer_ready` metric and `ReplicaTemplateObserverNotReady` alert, reporting whether the ReplicaTemplate CRD and its scale subresource are discoverable and, with `-replica-templates.watch-enabled=true`, whether the ReplicaTemplate watch is healthy. The alert is disabled by default; enable it with the mixin option `rollout_operator_replica_template_observer_alert_enabled: true`. #531
 
+## v0.41.3
+
+* [ENHANCEMENT] Rebuild the images with Go `1.27.5`, and the BoringCrypto image with updated Trixie glibc packages. #592
+* [ENHANCEMENT] Updated dependencies to address CVEs, including: #592
+  * `go.opentelemetry.io/otel` from `v1.45.0` to `v1.47.0` for CVE-2026-128086
+  * `go.opentelemetry.io/otel/sdk` from `v1.45.0` to `v1.47.0` for CVE-2026-128085
+  * `go.opentelemetry.io/otel/sdk/log` from `v0.21.0` to `v1.47.0` for CVE-2026-128085
+  * `go.opentelemetry.io/otel/trace` from `v1.45.0` to `v1.47.0` for CVE-2026-128085
+  * `golang.org/x/net` from `v0.62.0` to `v0.64.0` for CVE-2026-97044 and CVE-2026-97047
+
+## v0.41.2
+
+* [ENHANCEMENT] Rebuild the BoringCrypto image with updated Trixie glibc packages.
+* [ENHANCEMENT] Update `golang.org/x/net` to `v0.62.0`. #543
+
 ## v0.41.1
 
 * [ENHANCEMENT] Rebuild v0.41.0 with updated Go and distroless images.
