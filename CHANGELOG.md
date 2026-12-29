@@ -2,6 +2,16 @@
 
 ## main / unreleased
 
+## v0.41.3
+
+* [ENHANCEMENT] Rebuild the images with Go `1.27.5`, and the BoringCrypto image with updated Trixie glibc packages. #TODO
+* [ENHANCEMENT] Updated dependencies to address CVEs, including: #TODO
+  * `go.opentelemetry.io/otel` from `v1.45.0` to `v1.47.0` for CVE-2026-128086
+  * `go.opentelemetry.io/otel/sdk` from `v1.45.0` to `v1.47.0` for CVE-2026-128085
+  * `go.opentelemetry.io/otel/sdk/log` from `v0.21.0` to `v1.47.0` for CVE-2026-128085
+  * `go.opentelemetry.io/otel/trace` from `v1.45.0` to `v1.47.0` for CVE-2026-128085
+  * `golang.org/x/net` from `v0.62.0` to `v0.64.0` for CVE-2026-97044 and CVE-2026-97047
+
 ## v0.41.2
 
 * [ENHANCEMENT] Rebuild the BoringCrypto image with updated Trixie glibc packages.
