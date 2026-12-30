@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/grafana/rollout-operator/pkg/config"
+	"github.com/grafana/rollout-operator/pkg/phased"
 )
 
 const phasedControllerUser = "system:serviceaccount:test:rollout-operator"
@@ -305,4 +306,112 @@ func TestPhasedAdmissionBypassPreservesManualPauseAfterExpiry(t *testing.T) {
 		removed := applyPhased(t, next, expired, "gitops", phasedTestNow.Add(time.Minute))
 		require.True(t, removed.Spec.Paused)
 	}
+}
+
+func TestPhasedHealthAdmissionHoldsFirstZoneAndProtectsHistory(t *testing.T) {
+	d := phasedZone("a", "")
+	d.Annotations[config.RolloutHealthCheckAnnotationKey] = "health"
+	d.Annotations[phased.HealthBaselineAnnotation] = "forged"
+	waiting := applyPhased(t, d, nil, "gitops", phasedTestNow)
+	require.True(t, waiting.Spec.Paused)
+	require.Empty(t, waiting.Annotations[phased.HealthBaselineAnnotation])
+	next := waiting.DeepCopy()
+	next.Annotations[phased.HealthBaselineAnnotation] = "captured"
+	denied := applyPhased(t, next, waiting, "gitops", phasedTestNow)
+	require.Empty(t, denied.Annotations[phased.HealthBaselineAnnotation])
+	saved := applyPhased(t, next, waiting, phasedControllerUser, phasedTestNow)
+	require.Equal(t, "captured", saved.Annotations[phased.HealthBaselineAnnotation])
+	released := completePhased(t, saved)
+	require.False(t, released.Spec.Paused)
+	edited := released.DeepCopy()
+	edited.Annotations[phased.HealthBaselineAnnotation] = "forged"
+	require.Equal(t, "captured", applyPhased(t, edited, released, "gitops", phasedTestNow).Annotations[phased.HealthBaselineAnnotation])
+	// A policy correction preserves the historical identity; a new rollout does not.
+	edited = released.DeepCopy()
+	edited.Annotations[config.RolloutHealthCheckAnnotationKey] = "corrected"
+	require.Equal(t, "captured", applyPhased(t, edited, released, "gitops", phasedTestNow).Annotations[phased.HealthBaselineAnnotation])
+	edited.Annotations[config.RolloutRevisionAnnotationKey] = "release-3"
+	updated := applyPhased(t, edited, released, "gitops", phasedTestNow)
+	require.True(t, updated.Spec.Paused)
+	require.Empty(t, updated.Annotations[phased.HealthBaselineAnnotation])
+	recreated := applyPhased(t, released, nil, "gitops", phasedTestNow)
+	require.True(t, recreated.Spec.Paused)
+	require.Empty(t, recreated.Annotations[phased.HealthBaselineAnnotation])
+}
+
+func TestPhasedHealthManualPauseCanBeWithdrawnWhileHeld(t *testing.T) {
+	d := phasedZone("a", "")
+	d.Spec.Paused = true
+	d.Annotations[config.RolloutHealthCheckAnnotationKey] = "health"
+	waiting := applyPhased(t, d, nil, "gitops", phasedTestNow)
+	require.Equal(t, "true", waiting.Annotations[config.RolloutHadPausedAnnotationKey])
+	reapply := waiting.DeepCopy()
+	reapply.Spec.Paused = false
+	reapplied := applyPhased(t, reapply, waiting, "gitops", phasedTestNow)
+	require.True(t, reapplied.Spec.Paused)
+	require.Equal(t, "true", reapplied.Annotations[config.RolloutHadPausedAnnotationKey])
+	require.True(t, completePhased(t, reapplied).Spec.Paused, "routine reconciliation must preserve manual pause on release")
+	resume := reapplied.DeepCopy()
+	resume.Annotations[phased.ResumeGateAnnotation] = reapplied.Annotations[config.RolloutDependencyGateAnnotationKey]
+	resumed := applyPhased(t, resume, reapplied, "operator-user", phasedTestNow)
+	require.True(t, resumed.Spec.Paused, "resume withdraws manual intent but not the health gate")
+	require.Equal(t, "false", resumed.Annotations[config.RolloutHadPausedAnnotationKey])
+	reinvoked := applyPhased(t, resumed, reapplied, "operator-user", phasedTestNow)
+	require.Equal(t, "false", reinvoked.Annotations[config.RolloutHadPausedAnnotationKey])
+	completed := completePhased(t, reinvoked)
+	require.False(t, completed.Spec.Paused)
+	require.Empty(t, completed.Annotations[phased.ResumeGateAnnotation])
+	stale := reapplied.DeepCopy()
+	stale.Annotations[phased.ResumeGateAnnotation] = "old-gate"
+	require.Equal(t, "true", applyPhased(t, stale, reapplied, "operator-user", phasedTestNow).Annotations[config.RolloutHadPausedAnnotationKey])
+}
+
+func TestPhasedHealthInitialMarkerCannotBeForgedOrReused(t *testing.T) {
+	d := phasedZone("a", "")
+	d.Annotations[config.RolloutHealthCheckAnnotationKey] = "health"
+	created := applyPhased(t, d, nil, "gitops", phasedTestNow)
+	initial := created.Annotations[phased.HealthInitialRolloutAnnotation]
+	require.NotEmpty(t, initial)
+	// First opt-in of an existing object is not first-ever deployment.
+	existing := d.DeepCopy()
+	existing.Labels = nil
+	forged := d.DeepCopy()
+	forged.Annotations[phased.HealthInitialRolloutAnnotation] = initial
+	require.Empty(t, applyPhased(t, forged, existing, "gitops", phasedTestNow).Annotations[phased.HealthInitialRolloutAnnotation])
+	// A legitimate marker survives ordinary updates, but not a new revision.
+	changed := created.DeepCopy()
+	delete(changed.Annotations, phased.HealthInitialRolloutAnnotation)
+	require.Equal(t, initial, applyPhased(t, changed, created, "gitops", phasedTestNow).Annotations[phased.HealthInitialRolloutAnnotation])
+	changed.Annotations[config.RolloutRevisionAnnotationKey] = "release-3"
+	updated := applyPhased(t, changed, created, "gitops", phasedTestNow)
+	require.Empty(t, updated.Annotations[phased.HealthInitialRolloutAnnotation])
+	newGate := updated.Annotations[config.RolloutDependencyGateAnnotationKey]
+	forged = updated.DeepCopy()
+	forged.Annotations[phased.HealthInitialRolloutAnnotation] = newGate
+	require.Empty(t, applyPhased(t, forged, updated, "gitops", phasedTestNow).Annotations[phased.HealthInitialRolloutAnnotation])
+}
+
+func TestPhasedInitialOptInRejectsMarkerOnOldUnprotectedObject(t *testing.T) {
+	d := phasedZone("a", "")
+	d.Annotations[config.RolloutHealthCheckAnnotationKey] = "health"
+	gate, err := phased.GateID(d)
+	require.NoError(t, err)
+	zero := int32(0)
+	d.Spec.Replicas = &zero
+	old := d.DeepCopy()
+	old.Labels = nil
+	old.Annotations[phased.HealthInitialRolloutAnnotation] = gate
+	old.Annotations[config.RolloutDependencyGateAnnotationKey] = gate
+	old.Annotations[config.RolloutDependencyPhaseAnnotationKey] = config.RolloutDependencyPhaseComplete
+	incoming := old.DeepCopy()
+	incoming.Labels = d.Labels
+	opted := applyPhased(t, incoming, old, "gitops", phasedTestNow)
+	require.True(t, opted.Spec.Paused)
+	require.Empty(t, opted.Annotations[phased.HealthInitialRolloutAnnotation])
+	one := int32(1)
+	scaled := opted.DeepCopy()
+	scaled.Spec.Replicas = &one
+	scaled = applyPhased(t, scaled, opted, "gitops", phasedTestNow)
+	require.Empty(t, scaled.Annotations[phased.HealthInitialRolloutAnnotation], "scale-up on the same revision must not restore an untrusted marker")
+	require.Equal(t, gate, scaled.Annotations[config.RolloutDependencyGateAnnotationKey])
 }

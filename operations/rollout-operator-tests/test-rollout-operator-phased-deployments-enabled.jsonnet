@@ -15,4 +15,5 @@ assert webhook.objectSelector.matchLabels['grafana.com/rollout-phased'] == 'true
 assert manifests.rollout_operator_args['phased-deployments.enabled'] == true;
 assert std.length(std.filter(function(rule) std.member(rule.resources, 'deployments') && rule.verbs == ['get', 'list', 'watch', 'patch'], manifests.rollout_operator_role.rules)) == 1;
 assert std.length(std.filter(function(rule) std.member(rule.resources, 'events') && rule.verbs == ['create', 'patch'], both.rollout_operator_role.rules)) == 1;
+assert std.length(std.filter(function(rule) std.member(rule.resources, 'replicasets') && rule.verbs == ['get', 'list'], manifests.rollout_operator_role.rules)) == 1;
 manifests

@@ -482,17 +482,7 @@ func runOperator(
 		broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: coreKubeClient.CoreV1().Events(cfg.kubeNamespace)})
 		recorder = broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "rollout-operator"})
 	}
-	if cfg.phasedDeploymentsEnabled {
-		phasedController := controller.NewPhasedDeploymentController(coreKubeClient, cfg.kubeNamespace, cfg.reconcileInterval, reg, recorder, logger)
-		stop, err := phasedController.Start(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			fatal(err)
-		}
-		defer stop()
-	}
+	var healthGate *healthcheck.Gate
 	if cfg.healthCheckEnabled {
 		observer := healthcheck.NewObserver(dynamicClient, cfg.kubeNamespace, logger, healthMetrics)
 		defer stopOnCancel(ctx, observer.Stop)()
@@ -503,7 +493,22 @@ func runOperator(
 				level.Error(logger).Log("msg", "health-check observer failed", "err", err)
 			}
 		}()
-		c.SetHealthCheck(healthcheck.NewGate(observer, healthcheck.NewEvaluator(nil, healthMetrics, logger), healthMetrics, recorder, logger), healthMetrics)
+		healthGate = healthcheck.NewGate(observer, healthcheck.NewEvaluator(nil, healthMetrics, logger), healthMetrics, recorder, logger)
+		c.SetHealthCheck(healthGate, healthMetrics)
+	}
+	if cfg.phasedDeploymentsEnabled {
+		phasedController := controller.NewPhasedDeploymentController(coreKubeClient, cfg.kubeNamespace, cfg.reconcileInterval, reg, recorder, logger)
+		if healthGate != nil {
+			phasedController.SetHealthCheck(healthGate)
+		}
+		stop, err := phasedController.Start(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			fatal(err)
+		}
+		defer stop()
 	}
 	defer stopOnCancel(ctx, c.Stop)()
 	if err := c.Init(); err != nil {

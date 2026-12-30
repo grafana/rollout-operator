@@ -159,6 +159,9 @@
          policyRule.withApiGroups('apps') +
          policyRule.withResources(['deployments']) +
          policyRule.withVerbs(['get', 'list', 'watch', 'patch']),
+         policyRule.withApiGroups('apps') +
+         policyRule.withResources(['replicasets']) +
+         policyRule.withVerbs(['get', 'list']),
        ] else []) +
       (if $._config.rollout_health_check_enabled || $._config.rollout_phased_deployments_enabled then [
          policyRule.withApiGroups('') +

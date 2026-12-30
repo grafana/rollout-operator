@@ -97,6 +97,51 @@ func NewGate(provider ConfigProvider, evaluator *Evaluator, metrics *Metrics, re
 	}
 }
 
+// ValidateBinding checks whether an explicitly bound policy is usable without
+// evaluating metrics. Callers may use it for a proven initial rollout or an
+// unchanged recovery population.
+func (g *Gate) ValidateBinding(ctx context.Context, req Request) Decision {
+	state, unlock := g.acquireState(requestStateKey(req))
+	defer unlock()
+	state.reset()
+	if ctx.Err() != nil {
+		return g.interrupted(req, state)
+	}
+	if _, decision := g.inspectBinding(req, state); decision.ShouldPause {
+		return decision
+	}
+	return g.finalize(req, state, Decision{Reason: "health policy binding is valid; no comparison requested"}, false)
+}
+
+// ComparisonRequired validates policy selection before callers require historical
+// data. Only a nonempty policy with every check explicitly disabled skips history.
+// Inspecting an enabled policy preserves its evaluation counters and deadlines.
+func (g *Gate) ComparisonRequired(ctx context.Context, req Request) (bool, Decision) {
+	state, unlock := g.acquireState(requestStateKey(req))
+	defer unlock()
+	if ctx.Err() != nil {
+		return true, g.interrupted(req, state)
+	}
+	cfg, decision := g.inspectBinding(req, state)
+	if decision.ShouldPause {
+		return true, decision
+	}
+	if cfg == nil {
+		state.reset()
+		return false, decision
+	}
+	if len(cfg.Checks) == 0 {
+		return true, Decision{}
+	}
+	for _, check := range cfg.Checks {
+		if !check.Disabled {
+			return true, Decision{}
+		}
+	}
+	state.reset()
+	return false, g.finalize(req, state, Decision{Reason: "all health checks are explicitly disabled"}, false)
+}
+
 // Caller holds the rollout lock.
 func (g *Gate) inspectBinding(req Request, state *rolloutState) (*Config, Decision) {
 	name := strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey])

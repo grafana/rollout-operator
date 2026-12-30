@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 func main() {
@@ -26,6 +28,11 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("/ready", probeHandler(ready))
 	mux.Handle("/alive", probeHandler(alive))
+	// Constant scalar Prometheus stub for controller integration tests.
+	mux.HandleFunc("/api/v1/query", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"scalar","result":[%d,"1"]}}`, time.Now().Unix())
+	})
 
 	if prefix := os.Getenv("PREFIX"); prefix != "" {
 		log.Printf("prefix=%s", prefix)

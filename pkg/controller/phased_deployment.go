@@ -21,27 +21,31 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	"github.com/grafana/rollout-operator/pkg/config"
+	"github.com/grafana/rollout-operator/pkg/healthcheck"
 	"github.com/grafana/rollout-operator/pkg/phased"
 )
 
 // PhasedDeploymentController releases whole Deployment zones in dependency order.
 // Admission holds new revisions before the native Deployment controller sees them.
-// This controller requires no health-check CRD or Prometheus queries.
+// Health-bound zones also capture history and gate successors through the shared engine.
 type PhasedDeploymentController struct {
-	client      kubernetes.Interface
-	namespace   string
-	interval    time.Duration
-	logger      log.Logger
-	recorder    record.EventRecorder
-	now         func() time.Time
-	factory     informers.SharedInformerFactory
-	informer    cache.SharedIndexInformer
-	wake        chan struct{}
-	phase       *prometheus.GaugeVec
-	bypass      *prometheus.GaugeVec
-	transitions *prometheus.CounterVec
-	reg         prometheus.Registerer
-	reported    map[string]string
+	client         kubernetes.Interface
+	namespace      string
+	interval       time.Duration
+	logger         log.Logger
+	recorder       record.EventRecorder
+	now            func() time.Time
+	factory        informers.SharedInformerFactory
+	informer       cache.SharedIndexInformer
+	wake           chan struct{}
+	phase          *prometheus.GaugeVec
+	bypass         *prometheus.GaugeVec
+	transitions    *prometheus.CounterVec
+	reg            prometheus.Registerer
+	reported       map[string]string
+	healthGate     HealthGate
+	healthRequests map[string]healthcheck.Request
+	healthDeadline time.Time
 }
 
 func NewPhasedDeploymentController(client kubernetes.Interface, namespace string, interval time.Duration, reg prometheus.Registerer, recorder record.EventRecorder, logger log.Logger) *PhasedDeploymentController {
@@ -50,7 +54,7 @@ func NewPhasedDeploymentController(client kubernetes.Interface, namespace string
 	}))
 	c := &PhasedDeploymentController{
 		client: client, namespace: namespace, interval: interval, reg: reg, recorder: recorder, logger: logger, now: time.Now,
-		factory: factory, informer: factory.Apps().V1().Deployments().Informer(), wake: make(chan struct{}, 1), reported: map[string]string{},
+		factory: factory, informer: factory.Apps().V1().Deployments().Informer(), wake: make(chan struct{}, 1), reported: map[string]string{}, healthRequests: map[string]healthcheck.Request{},
 		phase:       prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "rollout_operator_phased_deployment_phase", Help: "Current Deployment rollout phase (1 for the active phase)."}, []string{"deployment", "phase"}),
 		bypass:      prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "rollout_operator_phased_deployment_bypass_active", Help: "Whether new revisions can currently bypass predecessor readiness."}, []string{"deployment"}),
 		transitions: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rollout_operator_phased_deployment_transitions_total", Help: "Observed rollout phase transitions, including observations after controller restart."}, []string{"phase"}),
@@ -81,30 +85,34 @@ func (c *PhasedDeploymentController) Start(ctx context.Context) (func(), error) 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(c.interval)
-		defer ticker.Stop()
+		timer := time.NewTimer(0)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-c.wake:
-			case <-ticker.C:
+			case <-timer.C:
 			}
 			if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
 				level.Warn(c.logger).Log("msg", "phased Deployment reconciliation failed", "err", err)
 			}
-			// Bound reconciliation frequency even while status updates arrive rapidly.
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
+			timer.Reset(c.nextReconcileDelay())
 		}
 	}()
 	return func() { cancel(); <-done; c.factory.Shutdown(); c.unregister() }, nil
 }
 
 func (c *PhasedDeploymentController) unregister() {
+	for name := range c.healthRequests {
+		c.forgetHealth(name)
+	}
 	c.reg.Unregister(c.phase)
 	c.reg.Unregister(c.bypass)
 	c.reg.Unregister(c.transitions)
@@ -117,6 +125,7 @@ func (c *PhasedDeploymentController) enqueue() {
 }
 
 func (c *PhasedDeploymentController) reconcile(ctx context.Context) error {
+	c.healthDeadline = time.Time{}
 	list, err := c.client.AppsV1().Deployments(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: config.RolloutPhasedLabelKey + "=" + config.RolloutPhasedLabelValue})
 	if err != nil {
 		return err
@@ -140,6 +149,7 @@ func (c *PhasedDeploymentController) reconcile(ctx context.Context) error {
 	}
 	for name := range c.reported {
 		if !seen[name] {
+			c.forgetHealth(name)
 			delete(c.reported, name)
 			c.phase.DeletePartialMatch(prometheus.Labels{"deployment": name})
 			c.bypass.DeleteLabelValues(name)
@@ -160,6 +170,7 @@ func (c *PhasedDeploymentController) reconcileDeployment(ctx context.Context, na
 	}
 	d := byName[name]
 	if !phased.IsOptedIn(d) || d.DeletionTimestamp != nil {
+		c.forgetHealth(name)
 		return nil
 	}
 	active := phased.BypassActive(d, c.now())
@@ -169,11 +180,13 @@ func (c *PhasedDeploymentController) reconcileDeployment(ctx context.Context, na
 	}
 	gate, err := phased.GateID(d)
 	if err != nil {
+		c.forgetHealth(name)
 		c.report(d, "invalid", err.Error())
 		return nil
 	}
 	deps, _ := phased.Predecessor(d)
-	if deps == "" {
+	if deps == "" && !phased.HasHealthBinding(d) {
+		c.forgetHealth(name)
 		c.reportProgress(d)
 		return nil
 	}
@@ -182,6 +195,7 @@ func (c *PhasedDeploymentController) reconcileDeployment(ctx context.Context, na
 	// Completion authorizes this identity to finish, even after bypass expiry or
 	// subsequent predecessor degradation. A new identity must pass a new gate.
 	if current && phase == config.RolloutDependencyPhaseComplete {
+		c.forgetHealth(name)
 		if active {
 			c.report(d, "bypassed", "Current revision is authorized while the rollout bypass is active")
 		} else {
@@ -190,6 +204,7 @@ func (c *PhasedDeploymentController) reconcileDeployment(ctx context.Context, na
 		return nil
 	}
 	if !current || phase != config.RolloutDependencyPhaseWaiting || !d.Spec.Paused {
+		c.forgetHealth(name)
 		hadPaused := d.Spec.Paused
 		if phase == config.RolloutDependencyPhaseWaiting && d.Annotations[config.RolloutDependencyGateAnnotationKey] != "" {
 			hadPaused = d.Annotations[config.RolloutHadPausedAnnotationKey] == "true"
@@ -199,24 +214,55 @@ func (c *PhasedDeploymentController) reconcileDeployment(ctx context.Context, na
 	}
 	if !active {
 		if err := phased.ValidateChain(d, byName); err != nil {
+			c.forgetHealth(name)
 			c.report(d, "invalid", err.Error())
 			return nil
 		}
 		if deps != "" && !phased.DependencyReady(byName[deps], phased.Revision(d)) {
+			c.forgetHealth(name)
 			c.report(d, "waiting", "Waiting for predecessor "+deps+" to finish the shared revision")
 			return nil
 		}
+	}
+	if !active {
+		// Evaluate only the predecessor against its own history.
+		ok, err := c.checkDeploymentHealth(ctx, d, deps, byName)
+		if err != nil || !ok {
+			return err
+		}
+		if phased.HasHealthBinding(d) {
+			// Capture only at actual release, after predecessor approval. A
+			// manually paused zone must wait until its pause intent is cleared.
+			if d.Annotations[config.RolloutHadPausedAnnotationKey] == "true" {
+				c.report(d, "paused", "Deployment remains manually paused")
+				return nil
+			}
+			captured, err := c.captureDeploymentBaseline(ctx, d, gate)
+			if err != nil {
+				return err
+			}
+			if !captured {
+				return nil
+			}
+		}
+	}
+	if err := c.revalidateDeployments(ctx, byName, []string{d.Name, deps}); err != nil {
+		c.forgetHealth(name)
+		return err
 	}
 	// The API snapshot is consistent, but this is not a transaction with the
 	// predecessors. The target resourceVersion/UID prevents authorizing a changed
 	// target, including concurrent manual pauses, new revisions and recreation.
 	result, err := c.patch(ctx, d, gate, config.RolloutDependencyPhaseComplete, d.Annotations[config.RolloutHadPausedAnnotationKey] == "true", d.Annotations[config.RolloutHadPausedAnnotationKey] == "true")
 	if err != nil {
+		c.forgetHealth(name)
 		return err
 	}
 	if result.Annotations[config.RolloutDependencyGateAnnotationKey] != gate || result.Annotations[config.RolloutDependencyPhaseAnnotationKey] != config.RolloutDependencyPhaseComplete {
+		c.forgetHealth(name)
 		return fmt.Errorf("admission did not persist gate completion")
 	}
+	c.forgetHealth(name)
 	if active {
 		c.report(result, "bypassed", "Current revision is authorized while the rollout bypass is active")
 	} else {

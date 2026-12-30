@@ -38,6 +38,22 @@ func Predecessor(d *appsv1.Deployment) (string, error) {
 	return name, nil
 }
 
+// HasHealthBinding means this zone must capture history before starting and
+// have its own health evaluated before a successor can start.
+func HasHealthBinding(d *appsv1.Deployment) bool {
+	return d != nil && strings.TrimSpace(d.Annotations[config.RolloutHealthCheckAnnotationKey]) != ""
+}
+
+// ResumeGateAnnotation explicitly withdraws a saved manual pause for one gate.
+// Admission retains it while waiting for reinvocation and removes it on completion.
+const ResumeGateAnnotation = "grafana.com/rollout-resume-gate"
+
+const HealthBaselineAnnotation = "grafana.com/rollout-deployment-health-baseline"
+
+// HealthInitialRolloutAnnotation is assigned by admission only on CREATE. An
+// empty pod list alone is never evidence that a workload has no prior version.
+const HealthInitialRolloutAnnotation = "grafana.com/rollout-deployment-health-initial"
+
 func Revision(d *appsv1.Deployment) string {
 	if d == nil {
 		return ""
