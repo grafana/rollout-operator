@@ -10,21 +10,17 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+func validHealthCheck() *unstructured.Unstructured {
+	return mockHealthCheckUnstructured(map[string]interface{}{
+		"selector":      map[string]interface{}{"matchLabels": map[string]interface{}{"rollout-group": "ingester"}},
+		"prometheusURL": "http://prometheus:9090",
+		"checks":        []interface{}{map[string]interface{}{"name": "errors", "query": `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`, "successQuery": `${current} < bool ${baseline}`}},
+	})
+}
+
 func TestParseAndValidate(t *testing.T) {
 	t.Run("valid defaults", func(t *testing.T) {
-		obj := mockHealthCheckUnstructured(map[string]interface{}{
-			"selector": map[string]interface{}{
-				"matchLabels": map[string]interface{}{"rollout-group": "ingester"},
-			},
-			"prometheusURL": "http://prometheus:9090",
-			"checks": []interface{}{
-				map[string]interface{}{
-					"name":         "errors",
-					"query":        `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
-					"successQuery": `(${current} < bool 1) + (${current} < bool (2 * ${baseline})) > bool 0`,
-				},
-			},
-		})
+		obj := validHealthCheck()
 		cfg, err := ParseAndValidate(obj)
 		require.NoError(t, err)
 		require.Equal(t, "ingester-cell-health", cfg.Name)
@@ -39,16 +35,11 @@ func TestParseAndValidate(t *testing.T) {
 	})
 
 	t.Run("explicit policies", func(t *testing.T) {
-		obj := mockHealthCheckUnstructured(map[string]interface{}{
-			"selector":      map[string]interface{}{"matchLabels": map[string]interface{}{"rollout-group": "ingester"}},
-			"prometheusURL": "http://prometheus:9090",
-			"checks": []interface{}{map[string]interface{}{
-				"name": "errors", "query": `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`, "successQuery": `${current} < bool ${baseline}`,
-				"interval": "5s", "requiredSuccesses": int64(2), "timeout": "3s",
-				"onError":  map[string]interface{}{"action": "Proceed", "after": int64(3)},
-				"onNoData": map[string]interface{}{"action": "Proceed"},
-			}},
-		})
+		obj := validHealthCheck()
+		check := obj.Object["spec"].(map[string]interface{})["checks"].([]interface{})[0].(map[string]interface{})
+		check["interval"], check["requiredSuccesses"], check["timeout"] = "5s", int64(2), "3s"
+		check["onError"] = map[string]interface{}{"action": "Proceed", "after": int64(3)}
+		check["onNoData"] = map[string]interface{}{"action": "Proceed"}
 		cfg, err := ParseAndValidate(obj)
 		require.NoError(t, err)
 		c := cfg.Checks[0]
@@ -73,13 +64,7 @@ func mockHealthCheckUnstructured(spec map[string]interface{}) *unstructured.Unst
 }
 
 func TestRejectInvalidConfiguration(t *testing.T) {
-	valid := func() *unstructured.Unstructured {
-		return mockHealthCheckUnstructured(map[string]interface{}{
-			"selector":      map[string]interface{}{"matchLabels": map[string]interface{}{"rollout-group": "ingester"}},
-			"prometheusURL": "http://prometheus:9090",
-			"checks":        []interface{}{map[string]interface{}{"name": "errors", "query": `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`, "successQuery": `${current} < bool ${baseline}`}},
-		})
-	}
+
 	for _, tc := range []struct {
 		name  string
 		path  []string
@@ -95,7 +80,7 @@ func TestRejectInvalidConfiguration(t *testing.T) {
 		{"missing host", []string{"spec", "prometheusURL"}, "http://:9090"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			obj := valid()
+			obj := validHealthCheck()
 			require.NoError(t, unstructured.SetNestedField(obj.Object, tc.value, tc.path...))
 			_, err := ParseAndValidate(obj)
 			require.Error(t, err)
@@ -128,7 +113,7 @@ func TestRejectInvalidConfiguration(t *testing.T) {
 		{"unknown setting", "onError", map[string]interface{}{"action": "Proceed", "afterr": int64(2)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			obj := valid()
+			obj := validHealthCheck()
 			checks, _, err := unstructured.NestedSlice(obj.Object, "spec", "checks")
 			require.NoError(t, err)
 			checks[0].(map[string]interface{})[tc.field] = tc.value
@@ -137,7 +122,7 @@ func TestRejectInvalidConfiguration(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
-	obj := valid()
+	obj := validHealthCheck()
 	checks, _, err := unstructured.NestedSlice(obj.Object, "spec", "checks")
 	require.NoError(t, err)
 	require.NoError(t, unstructured.SetNestedSlice(obj.Object, append(checks, checks[0]), "spec", "checks"))
@@ -145,7 +130,7 @@ func TestRejectInvalidConfiguration(t *testing.T) {
 	require.ErrorContains(t, err, "duplicate")
 	_, err = ParseAndValidate(nil)
 	require.Error(t, err)
-	cfg, err := ParseAndValidate(valid())
+	cfg, err := ParseAndValidate(validHealthCheck())
 	require.NoError(t, err)
 	require.True(t, cfg.MatchesLabels(map[string]string{"rollout-group": "ingester"}))
 	require.False(t, cfg.MatchesLabels(map[string]string{"rollout-group": "other"}))
