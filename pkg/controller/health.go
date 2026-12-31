@@ -559,7 +559,7 @@ func (c *RolloutController) healthInputsUnchanged(ctx context.Context, sets []*v
 	if len(live.Items) != len(expected) {
 		return false, nil
 	}
-	selectors := map[types.UID]labels.Selector{}
+	var owned []*corev1.Pod
 	for i := range live.Items {
 		sts := &live.Items[i]
 		if expected[sts.UID] != healthWorkloadInputs(sts) {
@@ -569,26 +569,23 @@ func (c *RolloutController) healthInputsUnchanged(ctx context.Context, sets []*v
 		if err != nil {
 			return false, err
 		}
-		selectors[sts.UID] = selector
+		if sts.Spec.Selector == nil || selector.Empty() {
+			return false, fmt.Errorf("StatefulSet %s requires a nonempty pod selector", sts.Name)
+		}
+		livePods, err := c.kubeClient.CoreV1().Pods(sts.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+		if err != nil {
+			return false, fmt.Errorf("refresh health-check pods: %w", err)
+		}
+		for i := range livePods.Items {
+			pod := &livePods.Items[i]
+			if owner := metav1.GetControllerOf(pod); owner != nil && owner.UID == sts.UID {
+				owned = append(owned, pod)
+			}
+		}
 		if sts.UID == baseline.anchor.UID {
 			// Status may have been updated earlier in this reconciliation. Use the
 			// current resourceVersion for the authorization patch after comparison.
 			baseline.anchor.ResourceVersion = sts.ResourceVersion
-		}
-	}
-	livePods, err := c.kubeClient.CoreV1().Pods(baseline.anchor.Namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return false, fmt.Errorf("refresh health-check pods: %w", err)
-	}
-	var owned []*corev1.Pod
-	for i := range livePods.Items {
-		pod := &livePods.Items[i]
-		owner := metav1.GetControllerOf(pod)
-		if owner == nil {
-			continue
-		}
-		if selector, ok := selectors[owner.UID]; ok && selector.Matches(labels.Set(pod.Labels)) {
-			owned = append(owned, pod)
 		}
 	}
 	return healthPodInputs(pods) == healthPodInputs(owned), nil

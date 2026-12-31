@@ -1103,3 +1103,24 @@ func TestStatefulSetHealthMissingOwnedBaselineNeverRecaptured(t *testing.T) {
 	require.Empty(t, deletedHealthPods(client))
 	require.Empty(t, persistedHealthRollout(t, client).Zones)
 }
+
+func TestStatefulSetHealthRefreshUsesWorkloadSelectors(t *testing.T) {
+	c, client, _, sets := healthControllerFixture(t)
+	client.PrependReactor("list", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		selector := action.(ktesting.ListAction).GetListRestrictions().Labels
+		require.False(t, selector.Empty(), "health refresh must not list the entire namespace")
+		return false, nil, nil
+	})
+	baseline, err := c.prepareHealthRollout(context.Background(), sets[0].Labels[config.RolloutGroupLabelKey], sets)
+	require.NoError(t, err)
+	require.NotNil(t, baseline)
+	var pods []*corev1.Pod
+	for _, sts := range sets {
+		population, err := c.healthPods(sts)
+		require.NoError(t, err)
+		pods = append(pods, population...)
+	}
+	fresh, err := c.healthInputsUnchanged(context.Background(), sets, baseline, pods)
+	require.NoError(t, err)
+	require.True(t, fresh)
+}
