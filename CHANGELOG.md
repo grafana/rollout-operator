@@ -2,7 +2,7 @@
 
 ## main / unreleased
 
-* [FEATURE] Add the opt-in RolloutHealthCheck API, configuration validation, and validating webhook. Health evaluation and rollout gating are not enabled yet.
+* [FEATURE] Add the opt-in RolloutHealthCheck API. The CRD schema and its CEL rules validate each policy. #576
 
 ## v0.43.0
 
