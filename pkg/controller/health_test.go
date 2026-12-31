@@ -291,8 +291,8 @@ func TestStatefulSetHealthEnginePassPauseBypassRecovery(t *testing.T) {
 			q := &healthQuerier{pass: true}
 			provider := &healthProvider{ready: true, cfg: &healthcheck.Config{
 				Name: "health", Namespace: testNamespace, UID: "policy", Generation: 1, Selector: labels.SelectorFromSet(labels.Set{config.RolloutGroupLabelKey: "ingester"}), PrometheusURL: "http://prometheus",
-				Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, QueryTimeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}",
-					FailurePolicy: healthcheck.FailurePolicy{ConsecutiveFailures: 1, ConsecutiveSuccesses: 1, ReevaluationInterval: time.Nanosecond, ExceededAction: healthcheck.ActionPause},
+				Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}",
+					RequiredSuccesses: 1, Interval: time.Nanosecond,
 				}},
 			}}
 			recording.delegate = healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
@@ -587,8 +587,8 @@ func TestStatefulSetHealthDiscardsResultsWhenInputsChangeDuringQuery(t *testing.
 			q := &healthQuerier{pass: true, onQuery: func() { once.Do(func() { close(started); <-release }) }}
 			provider := &healthProvider{ready: true, cfg: &healthcheck.Config{
 				Name: "health", Namespace: testNamespace, UID: "policy", Generation: 1, Selector: labels.SelectorFromSet(labels.Set{config.RolloutGroupLabelKey: "ingester"}), PrometheusURL: "http://prometheus",
-				Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, QueryTimeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}",
-					FailurePolicy: healthcheck.FailurePolicy{ConsecutiveFailures: 1, ConsecutiveSuccesses: 1, ReevaluationInterval: time.Second, ExceededAction: healthcheck.ActionPause},
+				Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}",
+					RequiredSuccesses: 1, Interval: time.Second,
 				}},
 			}}
 			gate.delegate = healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
@@ -823,8 +823,8 @@ func TestStatefulSetHealthHealthyEarlierZoneCannotMaskRegression(t *testing.T) {
 	q := &isolatedZoneQuerier{}
 	provider := &healthProvider{ready: true, cfg: &healthcheck.Config{
 		Name: "health", Namespace: testNamespace, UID: "policy", Selector: labels.SelectorFromSet(labels.Set{config.RolloutGroupLabelKey: "ingester"}), PrometheusURL: "http://prometheus",
-		Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: 2 * time.Minute, QueryTimeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} >= bool ${baseline}",
-			FailurePolicy: healthcheck.FailurePolicy{ConsecutiveFailures: 1, ConsecutiveSuccesses: 1, ReevaluationInterval: time.Second, ExceededAction: healthcheck.ActionPause}}},
+		Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: 2 * time.Minute, Timeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} >= bool ${baseline}",
+			RequiredSuccesses: 1, Interval: time.Second}},
 	}}
 	gate.delegate = healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
 	require.NoError(t, c.reconcile(context.Background()))

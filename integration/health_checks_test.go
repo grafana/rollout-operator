@@ -38,7 +38,7 @@ func TestStatefulSetHealthChecksPauseAndResume(t *testing.T) {
 			"prometheusURL": "http://127.0.0.1:1",
 			"checks": []interface{}{map[string]interface{}{
 				"name": "availability", "query": "scalar(sum(rate(up{${targetMatchers}}[${range}])))", "successQuery": "${current} >= bool ${baseline}",
-				"errorPolicy": map[string]interface{}{"retryInterval": "1s", "maxAttempts": int64(1), "exhaustedAction": "Pause"},
+				"interval": "1s", "onError": map[string]interface{}{"action": "Pause"},
 			}},
 		},
 	}}
