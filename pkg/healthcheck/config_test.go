@@ -31,12 +31,11 @@ func TestParseAndValidate(t *testing.T) {
 		require.Equal(t, "http://prometheus:9090", cfg.PrometheusURL)
 		require.Len(t, cfg.Checks, 1)
 		require.Equal(t, ActionPause, cfg.Checks[0].OnError.Action)
-		require.Equal(t, ActionPause, cfg.Checks[0].OnError.Action)
 		require.Equal(t, ActionPause, cfg.Checks[0].OnNoData.Action)
-		require.Equal(t, defaultCurrentRange, cfg.Checks[0].CurrentRange)
-		require.Equal(t, defaultRequiredSuccesses, cfg.Checks[0].RequiredSuccesses)
-		require.Equal(t, defaultInterval, cfg.Checks[0].Interval)
-		require.Equal(t, defaultTimeout, cfg.Checks[0].Timeout)
+		require.Equal(t, 5*time.Minute, cfg.Checks[0].CurrentRange)
+		require.Equal(t, 1, cfg.Checks[0].RequiredSuccesses)
+		require.Equal(t, 30*time.Second, cfg.Checks[0].Interval)
+		require.Equal(t, 10*time.Second, cfg.Checks[0].Timeout)
 	})
 
 	t.Run("explicit policies", func(t *testing.T) {
@@ -58,70 +57,6 @@ func TestParseAndValidate(t *testing.T) {
 		require.Equal(t, 3*time.Second, c.Timeout)
 		require.Equal(t, ResultPolicy{Action: ActionProceed, After: 3}, c.OnError)
 		require.Equal(t, ResultPolicy{Action: ActionProceed, After: 1}, c.OnNoData)
-	})
-
-	t.Run("missing placeholders", func(t *testing.T) {
-		obj := mockHealthCheckUnstructured(map[string]interface{}{
-			"selector": map[string]interface{}{
-				"matchLabels": map[string]interface{}{"rollout-group": "ingester"},
-			},
-			"prometheusURL": "http://prometheus:9090",
-			"checks": []interface{}{
-				map[string]interface{}{
-					"name":         "errors",
-					"query":        `scalar(1)`,
-					"successQuery": `${current} < bool 1`,
-				},
-			},
-		})
-		_, err := ParseAndValidate(obj)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), placeholderTargetMatchers)
-	})
-
-	t.Run("duplicate check names", func(t *testing.T) {
-		obj := mockHealthCheckUnstructured(map[string]interface{}{
-			"selector": map[string]interface{}{
-				"matchLabels": map[string]interface{}{"rollout-group": "ingester"},
-			},
-			"prometheusURL": "http://prometheus:9090",
-			"checks": []interface{}{
-				map[string]interface{}{
-					"name":         "errors",
-					"query":        `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
-					"successQuery": `(${current} < bool (${baseline}))`,
-				},
-				map[string]interface{}{
-					"name":         "errors",
-					"query":        `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
-					"successQuery": `(${current} < bool (${baseline}))`,
-				},
-			},
-		})
-		_, err := ParseAndValidate(obj)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "duplicate")
-	})
-
-	t.Run("invalid onError action", func(t *testing.T) {
-		obj := mockHealthCheckUnstructured(map[string]interface{}{
-			"selector": map[string]interface{}{
-				"matchLabels": map[string]interface{}{"rollout-group": "ingester"},
-			},
-			"prometheusURL": "http://prometheus:9090",
-			"checks": []interface{}{
-				map[string]interface{}{
-					"name": "errors",
-					"onError": map[string]interface{}{
-						"action": "Nope",
-					},
-					"query":        `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
-					"successQuery": `(${current} < bool (${baseline}))`,
-				},
-			},
-		})
-		_, err := ParseAndValidate(obj)
-		require.Error(t, err)
 	})
 }
 
@@ -175,6 +110,7 @@ func TestRejectInvalidConfiguration(t *testing.T) {
 		{"bad duration", "currentRange", "tomorrow"}, {"nonboolean disabled", "disabled", "true"},
 		{"unknown query placeholder", "query", `${typo} + sum(rate(errors{${targetMatchers}}[${range}]))`},
 		{"unknown success placeholder", "successQuery", `${current} < bool (${baseline} + ${typo})`},
+		{"missing target matchers", "query", `scalar(1)`},
 		{"missing baseline", "successQuery", `${current} < bool 1`},
 		{"fractional after", "onError", map[string]interface{}{"action": "Proceed", "after": 1.5}},
 		{"zero after", "onNoData", map[string]interface{}{"action": "Proceed", "after": int64(0)}},
@@ -201,7 +137,13 @@ func TestRejectInvalidConfiguration(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
-	_, err := ParseAndValidate(nil)
+	obj := valid()
+	checks, _, err := unstructured.NestedSlice(obj.Object, "spec", "checks")
+	require.NoError(t, err)
+	require.NoError(t, unstructured.SetNestedSlice(obj.Object, append(checks, checks[0]), "spec", "checks"))
+	_, err = ParseAndValidate(obj)
+	require.ErrorContains(t, err, "duplicate")
+	_, err = ParseAndValidate(nil)
 	require.Error(t, err)
 	cfg, err := ParseAndValidate(valid())
 	require.NoError(t, err)
