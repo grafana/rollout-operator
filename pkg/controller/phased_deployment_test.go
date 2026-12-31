@@ -37,44 +37,77 @@ func phasedTestDeployment(name, dependency string) *appsv1.Deployment {
 	}
 	return d
 }
-func phasedTestController(t *testing.T, objects ...runtime.Object) (*PhasedDeploymentController, *fake.Clientset, *record.FakeRecorder) {
-	t.Helper()
-	client := fake.NewSimpleClientset(objects...)
-	events := record.NewFakeRecorder(100)
-	c := NewPhasedDeploymentController(client, "test", time.Millisecond, prometheus.NewRegistry(), events, log.NewNopLogger())
-	t.Cleanup(c.unregister)
-	return c, client, events
+
+type deploymentFixture struct {
+	*PhasedDeploymentController
+	t      *testing.T
+	client *fake.Clientset
+	events *record.FakeRecorder
 }
+
+func phasedTestController(t *testing.T, objects ...runtime.Object) *deploymentFixture {
+	t.Helper()
+	f := &deploymentFixture{t: t, client: fake.NewSimpleClientset(objects...), events: record.NewFakeRecorder(100)}
+	f.PhasedDeploymentController = f.restart()
+	f.interval = time.Millisecond
+	return f
+}
+
+func (f *deploymentFixture) restart() *PhasedDeploymentController {
+	f.t.Helper()
+	c := NewPhasedDeploymentController(f.client, "test", time.Second, prometheus.NewRegistry(), f.events, log.NewNopLogger())
+	f.t.Cleanup(c.unregister)
+	return c
+}
+
+func (f *deploymentFixture) deployment(name string) *appsv1.Deployment {
+	f.t.Helper()
+	d, err := f.client.AppsV1().Deployments("test").Get(context.Background(), name, metav1.GetOptions{})
+	require.NoError(f.t, err)
+	return d
+}
+
+func (f *deploymentFixture) updateDeployment(d *appsv1.Deployment) {
+	f.t.Helper()
+	_, err := f.client.AppsV1().Deployments("test").Update(context.Background(), d, metav1.UpdateOptions{})
+	require.NoError(f.t, err)
+}
+
+func (f *deploymentFixture) updateStatus(d *appsv1.Deployment) {
+	f.t.Helper()
+	_, err := f.client.AppsV1().Deployments("test").UpdateStatus(context.Background(), d, metav1.UpdateOptions{})
+	require.NoError(f.t, err)
+}
+
+func (f *deploymentFixture) createDeployment(d *appsv1.Deployment) {
+	f.t.Helper()
+	_, err := f.client.AppsV1().Deployments("test").Create(context.Background(), d, metav1.CreateOptions{})
+	require.NoError(f.t, err)
+}
+
 func TestPhasedDeploymentOrderedRelease(t *testing.T) {
 	ctx := context.Background()
 	a, b, c := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a"), phasedTestDeployment("c", "b")
 	a.Status.ReadyReplicas = 0
-	controller, client, _ := phasedTestController(t, a, b, c)
-	require.NoError(t, controller.reconcile(ctx))
-	got, err := client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-	require.NoError(t, err)
+	f := phasedTestController(t, a, b, c)
+	require.NoError(t, f.reconcile(ctx))
+	got := f.deployment("b")
 	require.True(t, got.Spec.Paused)
 	a.Status.ReadyReplicas = 1
-	_, err = client.AppsV1().Deployments("test").UpdateStatus(ctx, a, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, controller.reconcileDeployment(ctx, "b"))
-	got, err = client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-	require.NoError(t, err)
+	f.updateStatus(a)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	got = f.deployment("b")
 	require.False(t, got.Spec.Paused)
 	// Fake clients don't increment generation for spec changes; model the API's behavior.
 	got.Generation++
-	_, err = client.AppsV1().Deployments("test").Update(ctx, got, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, controller.reconcileDeployment(ctx, "c"))
-	next, err := client.AppsV1().Deployments("test").Get(ctx, "c", metav1.GetOptions{})
-	require.NoError(t, err)
+	f.updateDeployment(got)
+	require.NoError(t, f.reconcileDeployment(ctx, "c"))
+	next := f.deployment("c")
 	require.True(t, next.Spec.Paused)
 	got.Status.ObservedGeneration = got.Generation
-	_, err = client.AppsV1().Deployments("test").UpdateStatus(ctx, got, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, controller.reconcileDeployment(ctx, "c"))
-	next, err = client.AppsV1().Deployments("test").Get(ctx, "c", metav1.GetOptions{})
-	require.NoError(t, err)
+	f.updateStatus(got)
+	require.NoError(t, f.reconcileDeployment(ctx, "c"))
+	next = f.deployment("c")
 	require.False(t, next.Spec.Paused)
 }
 
@@ -87,10 +120,9 @@ func TestPhasedDeploymentRejectsInvalidDependencyGraph(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a, b := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a")
 			change(a)
-			c, client, _ := phasedTestController(t, a, b)
-			require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-			got, err := client.AppsV1().Deployments("test").Get(context.Background(), "b", metav1.GetOptions{})
-			require.NoError(t, err)
+			f := phasedTestController(t, a, b)
+			require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+			got := f.deployment("b")
 			require.True(t, got.Spec.Paused)
 			require.Equal(t, config.RolloutDependencyPhaseWaiting, got.Annotations[config.RolloutDependencyPhaseAnnotationKey])
 		})
@@ -100,20 +132,18 @@ func TestPhasedDeploymentRejectsInvalidDependencyGraph(t *testing.T) {
 func TestPhasedDeploymentMissingDependencyRecovers(t *testing.T) {
 	ctx := context.Background()
 	b := phasedTestDeployment("b", "a")
-	c, client, events := phasedTestController(t, b)
-	require.NoError(t, c.reconcile(ctx))
-	require.NoError(t, c.reconcile(ctx))
-	require.Len(t, events.Events, 1, "unchanged failures must not flood events")
-	require.Equal(t, float64(1), testutil.ToFloat64(c.phase.WithLabelValues("b", "invalid")))
-	_, err := client.AppsV1().Deployments("test").Create(ctx, phasedTestDeployment("a", ""), metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
-	got, err := client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-	require.NoError(t, err)
+	f := phasedTestController(t, b)
+	require.NoError(t, f.reconcile(ctx))
+	require.NoError(t, f.reconcile(ctx))
+	require.Len(t, f.events.Events, 1, "unchanged failures must not flood events")
+	require.Equal(t, float64(1), testutil.ToFloat64(f.phase.WithLabelValues("b", "invalid")))
+	f.createDeployment(phasedTestDeployment("a", ""))
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	got := f.deployment("b")
 	require.False(t, got.Spec.Paused)
-	require.NoError(t, client.AppsV1().Deployments("test").Delete(ctx, "b", metav1.DeleteOptions{}))
-	require.NoError(t, c.reconcile(ctx))
-	require.Equal(t, 1, testutil.CollectAndCount(c.phase), "only root Deployment's phase remains")
+	require.NoError(t, f.client.AppsV1().Deployments("test").Delete(ctx, "b", metav1.DeleteOptions{}))
+	require.NoError(t, f.reconcile(ctx))
+	require.Equal(t, 1, testutil.CollectAndCount(f.phase), "only root Deployment's phase remains")
 }
 
 func TestPhasedDeploymentBypassExpiryAndManualPause(t *testing.T) {
@@ -124,25 +154,21 @@ func TestPhasedDeploymentBypassExpiryAndManualPause(t *testing.T) {
 			b.Annotations[config.RolloutHadPausedAnnotationKey] = fmt.Sprint(manual)
 			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			b.Annotations[config.RolloutBypassUntilAnnotationKey] = now.Add(time.Minute).Format(time.RFC3339)
-			c, client, _ := phasedTestController(t, b)
-			c.now = func() time.Time { return now }
-			require.NoError(t, c.reconcileDeployment(ctx, "b"))
-			got, err := client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-			require.NoError(t, err)
+			f := phasedTestController(t, b)
+			f.now = func() time.Time { return now }
+			require.NoError(t, f.reconcileDeployment(ctx, "b"))
+			got := f.deployment("b")
 			require.Equal(t, manual, got.Spec.Paused)
 			now = now.Add(2 * time.Minute)
-			require.NoError(t, c.reconcileDeployment(ctx, "b"))
-			got, err = client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-			require.NoError(t, err)
+			require.NoError(t, f.reconcileDeployment(ctx, "b"))
+			got = f.deployment("b")
 			require.Equal(t, config.RolloutDependencyPhaseComplete, got.Annotations[config.RolloutDependencyPhaseAnnotationKey])
 			require.Equal(t, manual, got.Spec.Paused)
 			got.Annotations[config.RolloutRevisionAnnotationKey] = "release-3"
-			_, err = client.AppsV1().Deployments("test").Update(ctx, got, metav1.UpdateOptions{})
-			require.NoError(t, err)
-			require.NoError(t, c.reconcileDeployment(ctx, "b"))
-			require.NoError(t, c.reconcileDeployment(ctx, "b"))
-			got, err = client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-			require.NoError(t, err)
+			f.updateDeployment(got)
+			require.NoError(t, f.reconcileDeployment(ctx, "b"))
+			require.NoError(t, f.reconcileDeployment(ctx, "b"))
+			got = f.deployment("b")
 			require.True(t, got.Spec.Paused)
 			require.Equal(t, config.RolloutDependencyPhaseWaiting, got.Annotations[config.RolloutDependencyPhaseAnnotationKey])
 		})
@@ -152,8 +178,8 @@ func TestPhasedDeploymentBypassExpiryAndManualPause(t *testing.T) {
 func TestPhasedDeploymentPromotionUsesPreconditions(t *testing.T) {
 	ctx := context.Background()
 	a, b := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a")
-	c, client, _ := phasedTestController(t, a, b)
-	client.PrependReactor("patch", "deployments", func(action ktesting.Action) (bool, runtime.Object, error) {
+	f := phasedTestController(t, a, b)
+	f.client.PrependReactor("patch", "deployments", func(action ktesting.Action) (bool, runtime.Object, error) {
 		var patch struct {
 			Metadata struct {
 				UID             types.UID `json:"uid"`
@@ -165,57 +191,48 @@ func TestPhasedDeploymentPromotionUsesPreconditions(t *testing.T) {
 		require.Equal(t, b.ResourceVersion, patch.Metadata.ResourceVersion)
 		return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "deployments"}, "b", fmt.Errorf("concurrent revision or pause change"))
 	})
-	require.Error(t, c.reconcileDeployment(ctx, "b"))
-	require.NotContains(t, c.reported, "b", "failed promotion must not report release")
+	require.Error(t, f.reconcileDeployment(ctx, "b"))
+	require.NotContains(t, f.reported, "b", "failed promotion must not report release")
 }
 
 func TestPhasedDeploymentFreshSnapshotAndAdmissionResult(t *testing.T) {
 	ctx := context.Background()
 	a, b := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a")
-	c, client, _ := phasedTestController(t, a, b)
+	f := phasedTestController(t, a, b)
 	// Stale informer data must not authorize a release.
-	require.NoError(t, c.informer.GetStore().Add(a.DeepCopy()))
+	require.NoError(t, f.informer.GetStore().Add(a.DeepCopy()))
 	a.Status.ReadyReplicas = 0
-	_, err := client.AppsV1().Deployments("test").UpdateStatus(ctx, a, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
-	require.Contains(t, c.reported["b"], "waiting")
+	f.updateStatus(a)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	require.Contains(t, f.reported["b"], "waiting")
 	a.Status.ReadyReplicas = 1
-	_, err = client.AppsV1().Deployments("test").UpdateStatus(ctx, a, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	client.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) { return true, b.DeepCopy(), nil })
-	require.ErrorContains(t, c.reconcileDeployment(ctx, "b"), "did not persist")
-	require.Contains(t, c.reported["b"], "waiting")
+	f.updateStatus(a)
+	f.client.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) { return true, b.DeepCopy(), nil })
+	require.ErrorContains(t, f.reconcileDeployment(ctx, "b"), "did not persist")
+	require.Contains(t, f.reported["b"], "waiting")
 }
 
 func TestPhasedDeploymentMultiplePredecessorsAndDurableCompletion(t *testing.T) {
 	ctx := context.Background()
 	a, b, c := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a,c"), phasedTestDeployment("c", "")
 	c.Status.AvailableReplicas = 0
-	controller, client, _ := phasedTestController(t, a, b, c)
-	require.NoError(t, controller.reconcileDeployment(ctx, "b"))
-	got, err := client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-	require.NoError(t, err)
+	f := phasedTestController(t, a, b, c)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	got := f.deployment("b")
 	require.True(t, got.Spec.Paused)
 	c.Status.AvailableReplicas = 1
-	_, err = client.AppsV1().Deployments("test").UpdateStatus(ctx, c, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, controller.reconcileDeployment(ctx, "b"))
-	got, err = client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-	require.NoError(t, err)
+	f.updateStatus(c)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	got = f.deployment("b")
 	require.False(t, got.Spec.Paused)
 	// Completion survives process restart, scaling and subsequent predecessor degradation.
 	a.Status.ReadyReplicas = 0
-	_, err = client.AppsV1().Deployments("test").UpdateStatus(ctx, a, metav1.UpdateOptions{})
-	require.NoError(t, err)
+	f.updateStatus(a)
 	*got.Spec.Replicas = 2
-	_, err = client.AppsV1().Deployments("test").Update(ctx, got, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	restarted := NewPhasedDeploymentController(client, "test", time.Second, prometheus.NewRegistry(), nil, log.NewNopLogger())
-	defer restarted.unregister()
+	f.updateDeployment(got)
+	restarted := f.restart()
 	require.NoError(t, restarted.reconcileDeployment(ctx, "b"))
-	got, err = client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-	require.NoError(t, err)
+	got = f.deployment("b")
 	require.False(t, got.Spec.Paused)
 }
 
@@ -224,9 +241,9 @@ func TestPhasedDeploymentIgnoresUnmanagedAndDeletingTargets(t *testing.T) {
 	a.Labels = nil
 	now := metav1.Now()
 	b.DeletionTimestamp = &now
-	c, client, _ := phasedTestController(t, a, b)
-	require.NoError(t, c.reconcile(context.Background()))
-	for _, action := range client.Actions() {
+	f := phasedTestController(t, a, b)
+	require.NoError(t, f.reconcile(context.Background()))
+	for _, action := range f.client.Actions() {
 		require.NotEqual(t, "patch", action.GetVerb())
 	}
 }
