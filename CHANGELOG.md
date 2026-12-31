@@ -2,6 +2,7 @@
 
 ## main / unreleased
 
+* [FEATURE] Add primitives for phased Deployment rollouts: the `phased` package and an admission handler. #580
 * [FEATURE] Gate StatefulSet zone progression on rollout health checks. Set `-health-check.enabled=true` to use this feature. #579
 * [FEATURE] Add a reusable health-check engine: a policy observer, a Prometheus evaluator, and a rollout gate. #578
 * [FEATURE] Add the opt-in RolloutHealthCheck API. The CRD schema and its CEL rules validate each policy. #576
