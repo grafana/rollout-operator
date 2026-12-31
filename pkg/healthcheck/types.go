@@ -25,7 +25,7 @@ type CheckOutcome string
 const (
 	OutcomePass    CheckOutcome = "pass"
 	OutcomePause   CheckOutcome = "pause"
-	OutcomeWarn    CheckOutcome = "warn"
+	OutcomeProceed CheckOutcome = "proceed"
 	OutcomeSkipped CheckOutcome = "skipped"
 )
 

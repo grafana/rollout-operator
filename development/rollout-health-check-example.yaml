@@ -7,24 +7,18 @@ spec:
   selector:
     matchLabels:
       rollout-group: ingester
-  prometheusURL: http://critical-prometheus.critical-o11y.svc.cluster.local.:9090/critical-prometheus
+  prometheusURL: http://prometheus:9090
   checks:
     - name: request-error-rate
       currentRange: 5m
       baselineRange: 10m
-      errorPolicy:
-        retryInterval: 10s
-        maxAttempts: 3
-        exhaustedAction: Pause
-      failurePolicy:
-        reevaluationInterval: 2m30s
-        consecutiveFailures: 3
-        consecutiveSuccesses: 1
-        exceededAction: Pause
-      noDataPolicy:
-        retryInterval: 30s
-        maxAttempts: 3
-        exhaustedAction: Pause
+      interval: 30s
+      requiredSuccesses: 1
+      timeout: 10s
+      onError:
+        action: Pause
+      onNoData:
+        action: Pause
       query: |
         scalar(
           sum(

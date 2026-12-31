@@ -687,12 +687,29 @@ requires `${current}` and `${baseline}`. Unknown placeholders are rejected.
 The evaluator will require scalar query results and scalar 0/1 success results;
 admission validates configuration, not PromQL execution or endpoint availability.
 
-Defaults are 5m current and 10m baseline ranges, error retries every 10s and
-no-data retries every 30s (three attempts each), and failure reevaluation every
-2m30s with three consecutive failures or one consecutive success. All policy
-actions default to `Pause`; `Warn` and `Disabled` are explicit alternatives.
-`disabled: true` skips an individual check. All configured durations must be
-positive Go duration strings and all attempt/consecutive counts at least one.
+Each check uses one `interval` (default `30s`), `requiredSuccesses` (default `1`),
+and `timeout` (default `10s` for the entire check, including all three queries).
+Current and historical query ranges default to `5m` and `10m`.
+A failed health measurement always pauses. The gate keeps evaluating so corrected
+workloads can recover after the required consecutive successes. Any other result
+resets the success streak; cancellation does not count as a measurement.
+
+`onError` and `onNoData` each default to `{action: Pause}`. To explicitly allow
+progress without a measurement, use `{action: Proceed, after: 3}`: the third
+consecutive occurrence of that result kind permits progress and emits a warning.
+Omitting `after` means `1`; setting it with `Pause` is invalid. Errors and no-data
+do not combine into one streak, and permitted progression does not count as a
+successful measurement. Missing, invalid, or mismatched policy bindings always
+pause, regardless of these settings. `disabled: true` still skips a check.
+
+The consecutive-success and consecutive-error distinction follows
+[Argo Rollouts analysis](https://argoproj.github.io/argo-rollouts/features/analysis/).
+Unlike a terminal AnalysisRun, this gate keeps retrying paused rollouts; `Proceed`
+on errors/no-data is an explicit local extension. There is no failure threshold
+or action that permits an observed unhealthy measurement. The previous
+`errorPolicy`, `noDataPolicy`, and `failurePolicy` check fields are removed; update
+manifests to the fields above. All configured durations must be positive Go
+duration strings and all counts at least one.
 
 The Jsonnet library installs the CRD and validating webhook only when
 `_config.rollout_health_check_enabled: true`, which requires webhooks enabled.

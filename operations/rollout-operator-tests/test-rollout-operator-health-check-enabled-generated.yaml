@@ -93,92 +93,82 @@ spec:
                       description: When true, this check is skipped while other checks
                         remain active.
                       type: boolean
-                    errorPolicy:
-                      description: Retry and action policy when a Prometheus query
-                        fails or is unreachable. Defaults to retryInterval=10s, maxAttempts=3,
-                        exhaustedAction=Pause.
-                      properties:
-                        exhaustedAction:
-                          description: Behavior when all attempts fail. Defaults to
-                            Pause.
-                          enum:
-                          - Pause
-                          - Warn
-                          - Disabled
-                          type: string
-                        maxAttempts:
-                          description: Maximum query attempts including the first.
-                            Defaults to 3.
-                          minimum: 1
-                          type: integer
-                        retryInterval:
-                          description: Delay between query attempts after an error.
-                            Defaults to 10s.
-                          type: string
-                      type: object
-                    failurePolicy:
-                      description: How failed successQuery results accumulate before
-                        gating. Defaults to reevaluationInterval=2m30s, consecutiveFailures=3,
-                        consecutiveSuccesses=1, exceededAction=Pause.
-                      properties:
-                        consecutiveFailures:
-                          description: Number of consecutive failed evaluations required
-                            before exceededAction. Defaults to 3.
-                          minimum: 1
-                          type: integer
-                        consecutiveSuccesses:
-                          description: Number of consecutive successful evaluations
-                            required to pass. Defaults to 1.
-                          minimum: 1
-                          type: integer
-                        exceededAction:
-                          description: Behavior when consecutiveFailures is reached.
-                            Defaults to Pause.
-                          enum:
-                          - Pause
-                          - Warn
-                          - Disabled
-                          type: string
-                        reevaluationInterval:
-                          description: Minimum time between evaluations that update
-                            consecutive counters. Defaults to 2m30s.
-                          type: string
-                      type: object
+                    interval:
+                      default: 30s
+                      description: Minimum delay between evaluations, regardless of
+                        outcome. Defaults to 30s.
+                      type: string
                     name:
                       description: Unique name of this check within the RolloutHealthCheck.
                       minLength: 1
                       type: string
-                    noDataPolicy:
-                      description: Retry and action policy when a query returns no
-                        data. Defaults to retryInterval=30s, maxAttempts=3, exhaustedAction=Pause.
+                    onError:
+                      default:
+                        action: Pause
+                      description: Behavior for query errors or timeouts. Defaults
+                        to Pause; Proceed is an explicit exception, not a successful
+                        measurement.
                       properties:
-                        exhaustedAction:
-                          description: Behavior when all attempts return no data.
-                            Defaults to Pause.
+                        action:
                           enum:
                           - Pause
-                          - Warn
-                          - Disabled
+                          - Proceed
                           type: string
-                        maxAttempts:
-                          description: Maximum query attempts including the first.
-                            Defaults to 3.
+                        after:
+                          description: With Proceed, authorize on the Nth consecutive
+                            occurrence of this result kind, including the first. Omitted
+                            means 1.
                           minimum: 1
                           type: integer
-                        retryInterval:
-                          description: Delay between query attempts after no-data.
-                            Defaults to 30s.
-                          type: string
+                      required:
+                      - action
                       type: object
+                      x-kubernetes-validations:
+                      - message: after is only valid with Proceed
+                        rule: '!has(self.after) || self.action == ''Proceed'''
+                    onNoData:
+                      default:
+                        action: Pause
+                      description: Behavior for missing query data. Defaults to Pause;
+                        Proceed is an explicit exception, not a successful measurement.
+                      properties:
+                        action:
+                          enum:
+                          - Pause
+                          - Proceed
+                          type: string
+                        after:
+                          description: With Proceed, authorize on the Nth consecutive
+                            occurrence of this result kind, including the first. Omitted
+                            means 1.
+                          minimum: 1
+                          type: integer
+                      required:
+                      - action
+                      type: object
+                      x-kubernetes-validations:
+                      - message: after is only valid with Proceed
+                        rule: '!has(self.after) || self.action == ''Proceed'''
                     query:
                       description: |
-                        PromQL that must return exactly one scalar. Required placeholders: ${targetMatchers} (namespace, zone/name, and pod matchers) and ${range}.
+                        PromQL that must return exactly one scalar. Required placeholders: ${targetMatchers} (namespace and pod matchers) and ${range}.
                       minLength: 1
                       type: string
+                    requiredSuccesses:
+                      default: 1
+                      description: Consecutive successful measurements needed to proceed.
+                        Every other result resets the streak.
+                      minimum: 1
+                      type: integer
                     successQuery:
                       description: |
                         PromQL evaluated after substituting ${current} and ${baseline} scalars. Must return scalar 1 (pass) or 0 (fail).
                       minLength: 1
+                      type: string
+                    timeout:
+                      default: 10s
+                      description: Total time budget for one check, including current,
+                        historical and success queries. Defaults to 10s.
                       type: string
                   required:
                   - name

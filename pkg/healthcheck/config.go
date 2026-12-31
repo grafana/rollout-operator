@@ -1,6 +1,7 @@
 package healthcheck
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,54 +26,41 @@ const (
 	placeholderCurrent        = "${current}"
 	placeholderBaseline       = "${baseline}"
 
-	defaultCurrentRange         = 5 * time.Minute
-	defaultBaselineRange        = 10 * time.Minute
-	defaultQueryTimeout         = 10 * time.Second
-	defaultErrorRetryInterval   = 10 * time.Second
-	defaultErrorMaxAttempts     = 3
-	defaultNoDataRetryInterval  = 30 * time.Second
-	defaultNoDataMaxAttempts    = 3
-	defaultReevaluationInterval = 2*time.Minute + 30*time.Second
-	defaultConsecutiveFailures  = 3
-	defaultConsecutiveSuccesses = 1
+	defaultCurrentRange      = 5 * time.Minute
+	defaultBaselineRange     = 10 * time.Minute
+	defaultTimeout           = 10 * time.Second
+	defaultInterval          = 30 * time.Second
+	defaultRequiredSuccesses = 1
 )
 
-// FailureAction controls how a failed, no-data, or exhausted check affects the rollout.
-type FailureAction string
+// ResultAction controls explicitly permitted progression without a measurement.
+type ResultAction string
 
 const (
-	ActionPause    FailureAction = "Pause"
-	ActionWarn     FailureAction = "Warn"
-	ActionDisabled FailureAction = "Disabled"
+	ActionPause   ResultAction = "Pause"
+	ActionProceed ResultAction = "Proceed"
 )
 
-// RetryPolicy controls retries for query errors or no-data responses.
-type RetryPolicy struct {
-	RetryInterval   time.Duration
-	MaxAttempts     int
-	ExhaustedAction FailureAction
-}
-
-// FailurePolicy controls how consecutive success/failure evaluations accumulate.
-type FailurePolicy struct {
-	ReevaluationInterval time.Duration
-	ConsecutiveFailures  int
-	ConsecutiveSuccesses int
-	ExceededAction       FailureAction
+// ResultPolicy applies only to query errors or missing data. Proceed requires
+// After consecutive occurrences of that result kind; it never permits a failed check.
+type ResultPolicy struct {
+	Action ResultAction
+	After  int
 }
 
 // Check is a single PromQL health check within a RolloutHealthCheck.
 type Check struct {
-	Name          string
-	CurrentRange  time.Duration
-	BaselineRange time.Duration
-	QueryTimeout  time.Duration
-	ErrorPolicy   RetryPolicy
-	FailurePolicy FailurePolicy
-	NoDataPolicy  RetryPolicy
-	Disabled      bool
-	Query         string
-	SuccessQuery  string
+	Name              string
+	CurrentRange      time.Duration
+	BaselineRange     time.Duration
+	Interval          time.Duration
+	RequiredSuccesses int
+	Timeout           time.Duration
+	OnError           ResultPolicy
+	OnNoData          ResultPolicy
+	Disabled          bool
+	Query             string
+	SuccessQuery      string
 }
 
 // Config is the parsed RolloutHealthCheck custom resource.
@@ -121,7 +109,9 @@ func ParseAndValidate(obj *unstructured.Unstructured) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(data, &spec); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&spec); err != nil {
 		return nil, fmt.Errorf("invalid health-check spec: %w", err)
 	}
 	cfg.PrometheusURL = strings.TrimSpace(spec.PrometheusURL)
@@ -169,36 +159,53 @@ func ParseAndValidate(obj *unstructured.Unstructured) (*Config, error) {
 
 // Pointer fields distinguish omitted settings from invalid explicit zero values.
 // Defaults and validation live here for both admission and informer parsing.
-type retrySpec struct {
-	RetryInterval   *string        `json:"retryInterval"`
-	MaxAttempts     *int           `json:"maxAttempts"`
-	ExhaustedAction *FailureAction `json:"exhaustedAction"`
-}
-type failureSpec struct {
-	ReevaluationInterval *string        `json:"reevaluationInterval"`
-	ConsecutiveFailures  *int           `json:"consecutiveFailures"`
-	ConsecutiveSuccesses *int           `json:"consecutiveSuccesses"`
-	ExceededAction       *FailureAction `json:"exceededAction"`
+type resultPolicySpec struct {
+	Action ResultAction `json:"action"`
+	After  *int         `json:"after"`
 }
 type checkSpec struct {
-	Name          string      `json:"name"`
-	Query         string      `json:"query"`
-	SuccessQuery  string      `json:"successQuery"`
-	Disabled      bool        `json:"disabled"`
-	CurrentRange  *string     `json:"currentRange"`
-	BaselineRange *string     `json:"baselineRange"`
-	ErrorPolicy   retrySpec   `json:"errorPolicy"`
-	NoDataPolicy  retrySpec   `json:"noDataPolicy"`
-	FailurePolicy failureSpec `json:"failurePolicy"`
+	Name              string            `json:"name"`
+	Query             string            `json:"query"`
+	SuccessQuery      string            `json:"successQuery"`
+	Disabled          bool              `json:"disabled"`
+	CurrentRange      *string           `json:"currentRange"`
+	BaselineRange     *string           `json:"baselineRange"`
+	Interval          *string           `json:"interval"`
+	RequiredSuccesses *int              `json:"requiredSuccesses"`
+	Timeout           *string           `json:"timeout"`
+	OnError           *resultPolicySpec `json:"onError"`
+	OnNoData          *resultPolicySpec `json:"onNoData"`
+}
+
+func parseResultPolicy(s *resultPolicySpec) (ResultPolicy, error) {
+	if s == nil {
+		return ResultPolicy{Action: ActionPause}, nil
+	}
+	switch s.Action {
+	case ActionPause:
+		if s.After != nil {
+			return ResultPolicy{}, errors.New("after is only valid with Proceed")
+		}
+		return ResultPolicy{Action: ActionPause}, nil
+	case ActionProceed:
+		after := 1
+		if s.After != nil {
+			after = *s.After
+		}
+		if after < 1 {
+			return ResultPolicy{}, errors.New("after must be >= 1")
+		}
+		return ResultPolicy{Action: ActionProceed, After: after}, nil
+	default:
+		return ResultPolicy{}, errors.New("action must be Pause or Proceed")
+	}
 }
 
 func (s checkSpec) parse(index int) (Check, error) {
 	c := Check{
 		Name: strings.TrimSpace(s.Name), Query: s.Query, SuccessQuery: s.SuccessQuery, Disabled: s.Disabled,
-		CurrentRange: defaultCurrentRange, BaselineRange: defaultBaselineRange, QueryTimeout: defaultQueryTimeout,
-		ErrorPolicy:   RetryPolicy{defaultErrorRetryInterval, defaultErrorMaxAttempts, ActionPause},
-		NoDataPolicy:  RetryPolicy{defaultNoDataRetryInterval, defaultNoDataMaxAttempts, ActionPause},
-		FailurePolicy: FailurePolicy{defaultReevaluationInterval, defaultConsecutiveFailures, defaultConsecutiveSuccesses, ActionPause},
+		CurrentRange: defaultCurrentRange, BaselineRange: defaultBaselineRange,
+		Interval: defaultInterval, RequiredSuccesses: defaultRequiredSuccesses, Timeout: defaultTimeout,
 	}
 	if c.Name == "" {
 		return Check{}, fmt.Errorf("checks[%d].name is required", index)
@@ -226,9 +233,8 @@ func (s checkSpec) parse(index int) (Check, error) {
 	}{
 		{"currentRange", s.CurrentRange, &c.CurrentRange},
 		{"baselineRange", s.BaselineRange, &c.BaselineRange},
-		{"errorPolicy.retryInterval", s.ErrorPolicy.RetryInterval, &c.ErrorPolicy.RetryInterval},
-		{"noDataPolicy.retryInterval", s.NoDataPolicy.RetryInterval, &c.NoDataPolicy.RetryInterval},
-		{"failurePolicy.reevaluationInterval", s.FailurePolicy.ReevaluationInterval, &c.FailurePolicy.ReevaluationInterval},
+		{"interval", s.Interval, &c.Interval},
+		{"timeout", s.Timeout, &c.Timeout},
 	} {
 		if field.value == nil {
 			continue
@@ -239,42 +245,18 @@ func (s checkSpec) parse(index int) (Check, error) {
 		}
 		*field.target = duration
 	}
-	for _, field := range []struct {
-		name   string
-		value  *int
-		target *int
-	}{
-		{"errorPolicy.maxAttempts", s.ErrorPolicy.MaxAttempts, &c.ErrorPolicy.MaxAttempts},
-		{"noDataPolicy.maxAttempts", s.NoDataPolicy.MaxAttempts, &c.NoDataPolicy.MaxAttempts},
-		{"failurePolicy.consecutiveFailures", s.FailurePolicy.ConsecutiveFailures, &c.FailurePolicy.ConsecutiveFailures},
-		{"failurePolicy.consecutiveSuccesses", s.FailurePolicy.ConsecutiveSuccesses, &c.FailurePolicy.ConsecutiveSuccesses},
-	} {
-		if field.value == nil {
-			continue
-		}
-		if *field.value < 1 {
-			return Check{}, fmt.Errorf("checks[%d].%s must be >= 1", index, field.name)
-		}
-		*field.target = *field.value
+	if s.RequiredSuccesses != nil {
+		c.RequiredSuccesses = *s.RequiredSuccesses
 	}
-	for _, field := range []struct {
-		name   string
-		value  *FailureAction
-		target *FailureAction
-	}{
-		{"errorPolicy.exhaustedAction", s.ErrorPolicy.ExhaustedAction, &c.ErrorPolicy.ExhaustedAction},
-		{"noDataPolicy.exhaustedAction", s.NoDataPolicy.ExhaustedAction, &c.NoDataPolicy.ExhaustedAction},
-		{"failurePolicy.exceededAction", s.FailurePolicy.ExceededAction, &c.FailurePolicy.ExceededAction},
-	} {
-		if field.value == nil {
-			continue
-		}
-		switch *field.value {
-		case ActionPause, ActionWarn, ActionDisabled:
-			*field.target = *field.value
-		default:
-			return Check{}, fmt.Errorf("checks[%d].%s must be Pause, Warn, or Disabled", index, field.name)
-		}
+	if c.RequiredSuccesses < 1 {
+		return Check{}, fmt.Errorf("checks[%d].requiredSuccesses must be >= 1", index)
+	}
+	var err error
+	if c.OnError, err = parseResultPolicy(s.OnError); err != nil {
+		return Check{}, fmt.Errorf("checks[%d].onError: %w", index, err)
+	}
+	if c.OnNoData, err = parseResultPolicy(s.OnNoData); err != nil {
+		return Check{}, fmt.Errorf("checks[%d].onNoData: %w", index, err)
 	}
 	return c, nil
 }

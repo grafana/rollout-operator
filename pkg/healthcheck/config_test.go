@@ -30,57 +30,34 @@ func TestParseAndValidate(t *testing.T) {
 		require.Equal(t, "ingester-cell-health", cfg.Name)
 		require.Equal(t, "http://prometheus:9090", cfg.PrometheusURL)
 		require.Len(t, cfg.Checks, 1)
-		require.Equal(t, ActionPause, cfg.Checks[0].FailurePolicy.ExceededAction)
-		require.Equal(t, ActionPause, cfg.Checks[0].ErrorPolicy.ExhaustedAction)
-		require.Equal(t, ActionPause, cfg.Checks[0].NoDataPolicy.ExhaustedAction)
+		require.Equal(t, ActionPause, cfg.Checks[0].OnError.Action)
+		require.Equal(t, ActionPause, cfg.Checks[0].OnError.Action)
+		require.Equal(t, ActionPause, cfg.Checks[0].OnNoData.Action)
 		require.Equal(t, defaultCurrentRange, cfg.Checks[0].CurrentRange)
-		require.Equal(t, defaultConsecutiveFailures, cfg.Checks[0].FailurePolicy.ConsecutiveFailures)
-		require.Equal(t, defaultErrorRetryInterval, cfg.Checks[0].ErrorPolicy.RetryInterval)
-		require.Equal(t, defaultNoDataRetryInterval, cfg.Checks[0].NoDataPolicy.RetryInterval)
+		require.Equal(t, defaultRequiredSuccesses, cfg.Checks[0].RequiredSuccesses)
+		require.Equal(t, defaultInterval, cfg.Checks[0].Interval)
+		require.Equal(t, defaultTimeout, cfg.Checks[0].Timeout)
 	})
 
 	t.Run("explicit policies", func(t *testing.T) {
 		obj := mockHealthCheckUnstructured(map[string]interface{}{
-			"selector": map[string]interface{}{
-				"matchLabels": map[string]interface{}{"rollout-group": "ingester"},
-			},
+			"selector":      map[string]interface{}{"matchLabels": map[string]interface{}{"rollout-group": "ingester"}},
 			"prometheusURL": "http://prometheus:9090",
-			"checks": []interface{}{
-				map[string]interface{}{
-					"name": "errors",
-					"errorPolicy": map[string]interface{}{
-						"retryInterval":   "5s",
-						"maxAttempts":     int64(2),
-						"exhaustedAction": "Warn",
-					},
-					"failurePolicy": map[string]interface{}{
-						"reevaluationInterval": "1m",
-						"consecutiveFailures":  int64(2),
-						"consecutiveSuccesses": int64(2),
-						"exceededAction":       "Pause",
-					},
-					"noDataPolicy": map[string]interface{}{
-						"retryInterval":   "15s",
-						"maxAttempts":     int64(4),
-						"exhaustedAction": "Disabled",
-					},
-					"query":        `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
-					"successQuery": `(${current} < bool (${baseline}))`,
-				},
-			},
+			"checks": []interface{}{map[string]interface{}{
+				"name": "errors", "query": `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`, "successQuery": `${current} < bool ${baseline}`,
+				"interval": "5s", "requiredSuccesses": int64(2), "timeout": "3s",
+				"onError":  map[string]interface{}{"action": "Proceed", "after": int64(3)},
+				"onNoData": map[string]interface{}{"action": "Proceed"},
+			}},
 		})
 		cfg, err := ParseAndValidate(obj)
 		require.NoError(t, err)
 		c := cfg.Checks[0]
-		require.Equal(t, 5*time.Second, c.ErrorPolicy.RetryInterval)
-		require.Equal(t, 2, c.ErrorPolicy.MaxAttempts)
-		require.Equal(t, ActionWarn, c.ErrorPolicy.ExhaustedAction)
-		require.Equal(t, time.Minute, c.FailurePolicy.ReevaluationInterval)
-		require.Equal(t, 2, c.FailurePolicy.ConsecutiveFailures)
-		require.Equal(t, 2, c.FailurePolicy.ConsecutiveSuccesses)
-		require.Equal(t, 15*time.Second, c.NoDataPolicy.RetryInterval)
-		require.Equal(t, 4, c.NoDataPolicy.MaxAttempts)
-		require.Equal(t, ActionDisabled, c.NoDataPolicy.ExhaustedAction)
+		require.Equal(t, 5*time.Second, c.Interval)
+		require.Equal(t, 2, c.RequiredSuccesses)
+		require.Equal(t, 3*time.Second, c.Timeout)
+		require.Equal(t, ResultPolicy{Action: ActionProceed, After: 3}, c.OnError)
+		require.Equal(t, ResultPolicy{Action: ActionProceed, After: 1}, c.OnNoData)
 	})
 
 	t.Run("missing placeholders", func(t *testing.T) {
@@ -126,7 +103,7 @@ func TestParseAndValidate(t *testing.T) {
 		require.Contains(t, err.Error(), "duplicate")
 	})
 
-	t.Run("invalid exhaustedAction", func(t *testing.T) {
+	t.Run("invalid onError action", func(t *testing.T) {
 		obj := mockHealthCheckUnstructured(map[string]interface{}{
 			"selector": map[string]interface{}{
 				"matchLabels": map[string]interface{}{"rollout-group": "ingester"},
@@ -135,8 +112,8 @@ func TestParseAndValidate(t *testing.T) {
 			"checks": []interface{}{
 				map[string]interface{}{
 					"name": "errors",
-					"errorPolicy": map[string]interface{}{
-						"exhaustedAction": "Nope",
+					"onError": map[string]interface{}{
+						"action": "Nope",
 					},
 					"query":        `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
 					"successQuery": `(${current} < bool (${baseline}))`,
@@ -199,10 +176,20 @@ func TestRejectInvalidConfiguration(t *testing.T) {
 		{"unknown query placeholder", "query", `${typo} + sum(rate(errors{${targetMatchers}}[${range}]))`},
 		{"unknown success placeholder", "successQuery", `${current} < bool (${baseline} + ${typo})`},
 		{"missing baseline", "successQuery", `${current} < bool 1`},
-		{"fractional attempts", "errorPolicy", map[string]interface{}{"maxAttempts": 1.5}},
-		{"zero attempts", "noDataPolicy", map[string]interface{}{"maxAttempts": int64(0)}},
-		{"zero successes", "failurePolicy", map[string]interface{}{"consecutiveSuccesses": int64(0)}},
-		{"negative retry", "errorPolicy", map[string]interface{}{"retryInterval": "-1s"}},
+		{"fractional after", "onError", map[string]interface{}{"action": "Proceed", "after": 1.5}},
+		{"zero after", "onNoData", map[string]interface{}{"action": "Proceed", "after": int64(0)}},
+		{"pause after", "onError", map[string]interface{}{"action": "Pause", "after": int64(2)}},
+		{"missing action", "onNoData", map[string]interface{}{}},
+		{"unknown action", "onNoData", map[string]interface{}{"action": "Warn"}},
+		{"zero successes", "requiredSuccesses", int64(0)},
+		{"fractional successes", "requiredSuccesses", 1.5},
+		{"negative interval", "interval", "-1s"},
+		{"zero timeout", "timeout", "0s"},
+		{"invalid timeout", "timeout", "soon"},
+		{"legacy errors", "errorPolicy", map[string]interface{}{"maxAttempts": int64(3)}},
+		{"legacy failure", "failurePolicy", map[string]interface{}{"consecutiveSuccesses": int64(1)}},
+		{"legacy no data", "noDataPolicy", map[string]interface{}{}},
+		{"unknown setting", "onError", map[string]interface{}{"action": "Proceed", "afterr": int64(2)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := valid()
@@ -231,5 +218,6 @@ func TestDocumentedExample(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "rollout-operator-development", cfg.Namespace)
 	require.Equal(t, 10*time.Minute, cfg.Checks[0].BaselineRange)
-	require.Equal(t, 3, cfg.Checks[0].ErrorPolicy.MaxAttempts)
+	require.Equal(t, 30*time.Second, cfg.Checks[0].Interval)
+	require.Equal(t, ResultPolicy{Action: ActionPause}, cfg.Checks[0].OnError)
 }
