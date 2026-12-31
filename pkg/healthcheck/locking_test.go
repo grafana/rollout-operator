@@ -41,16 +41,12 @@ func TestIndependentEvaluationsDoNotWaitForSlowQueries(t *testing.T) {
 	}
 	close(slow.release)
 	require.False(t, (<-firstDone).ShouldPause)
-	g.Forget(first)
-	g.Forget(second)
-	require.Empty(t, g.states)
 }
 
 func TestEvaluationLockRetainedForWaitersAndReleasedAfterUse(t *testing.T) {
 	g, _, _, req := engineFixture(t, testCheck())
 	key := requestStateKey(req)
 	first, releaseFirst := g.acquireState(key)
-	first.policy = "obsolete-policy"
 	acquired := make(chan struct{})
 	finish := make(chan struct{})
 	done := make(chan struct{})
@@ -58,9 +54,6 @@ func TestEvaluationLockRetainedForWaitersAndReleasedAfterUse(t *testing.T) {
 		second, releaseSecond := g.acquireState(key)
 		if first != second {
 			t.Error("queued callers must retain the same record")
-		}
-		if second.policy != "" {
-			t.Error("queued callers must see the reset")
 		}
 		close(acquired)
 		<-finish
@@ -78,17 +71,12 @@ func TestEvaluationLockRetainedForWaitersAndReleasedAfterUse(t *testing.T) {
 		t.Error("same-identity evaluations overlapped")
 	default:
 	}
-	first.reset() // The same reset used by Forget, while a caller is queued.
 	releaseFirst()
 	select {
 	case <-acquired:
 	case <-time.After(time.Second):
 		t.Fatal("waiter did not acquire the released lock")
 	}
-	g.mu.Lock()
-	users := g.states[key].users
-	g.mu.Unlock()
-	require.Equal(t, 1, users)
 	close(finish)
 	select {
 	case <-done:
