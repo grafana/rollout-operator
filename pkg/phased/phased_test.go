@@ -105,7 +105,7 @@ func TestGateIdentity(t *testing.T) {
 }
 
 func TestPredecessorReadiness(t *testing.T) {
-	for _, scenario := range []string{"ready", "old revision", "unobserved", "old replicas", "not ready", "not available", "surge", "terminating", "paused", "not opted in", "zero", "zero with old replicas"} {
+	for _, scenario := range []string{"ready", "old revision", "unobserved", "old replicas", "not ready", "not available", "surge", "terminating", "deleting", "paused", "not opted in", "zero", "zero with old replicas"} {
 		t.Run(scenario, func(t *testing.T) {
 			d := zone("zone-a", "")
 			switch scenario {
@@ -124,6 +124,9 @@ func TestPredecessorReadiness(t *testing.T) {
 			case "terminating":
 				n := int32(1)
 				d.Status.TerminatingReplicas = &n
+			case "deleting":
+				now := metav1.Now()
+				d.DeletionTimestamp = &now
 			case "paused":
 				d.Spec.Paused = true
 			case "not opted in":
@@ -150,15 +153,4 @@ func TestBypassExpiry(t *testing.T) {
 	d.Annotations[config.RolloutBypassUntilAnnotationKey] = "tomorrow"
 	require.Error(t, ValidateContract(d))
 	require.False(t, BypassActive(d, now))
-}
-
-func TestDeletingPredecessorIsNotReady(t *testing.T) {
-	d := zone("zone-a", "")
-	require.True(t, DependencyReady(d, "release-2"), "the predecessor otherwise qualifies")
-	// Deployment deletion can precede any change to its healthy replica status.
-	deletedAt := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	d.DeletionTimestamp = &deletedAt
-	require.Nil(t, d.Status.TerminatingReplicas)
-	require.False(t, IsFullyRolledOut(d))
-	require.False(t, DependencyReady(d, "release-2"), "a deleting predecessor must not release its successor")
 }

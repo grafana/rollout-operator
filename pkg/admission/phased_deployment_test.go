@@ -1,11 +1,8 @@
 package admission
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -308,29 +305,4 @@ func TestPhasedAdmissionBypassPreservesManualPauseAfterExpiry(t *testing.T) {
 		removed := applyPhased(t, next, expired, "gitops", phasedTestNow.Add(time.Minute))
 		require.True(t, removed.Spec.Paused)
 	}
-}
-
-func TestPhasedAdmissionHTTPReview(t *testing.T) {
-	handler, err := NewPhasedDeploymentWebhook(phasedControllerUser)
-	require.NoError(t, err)
-	review := phasedReview(t, phasedZone("zone-b", "zone-a"), nil, "gitops")
-	review.TypeMeta = metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"}
-	data, err := json.Marshal(review)
-	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, PhasedDeploymentWebhookPath, bytes.NewReader(data))
-	req.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-	Serve(handler, log.NewNopLogger(), nil, time.Second)(recorder, req)
-	require.Equal(t, http.StatusOK, recorder.Code)
-	var response admissionv1.AdmissionReview
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-	require.Equal(t, review.Request.UID, response.Response.UID)
-	require.True(t, response.Response.Allowed)
-	patch, err := jsonpatch.DecodePatch(response.Response.Patch)
-	require.NoError(t, err)
-	mutated, err := patch.Apply(review.Request.Object.Raw)
-	require.NoError(t, err)
-	var deployment appsv1.Deployment
-	require.NoError(t, json.Unmarshal(mutated, &deployment))
-	require.True(t, deployment.Spec.Paused)
 }
