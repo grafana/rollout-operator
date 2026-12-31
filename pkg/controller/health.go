@@ -43,6 +43,7 @@ type healthZoneBaseline struct {
 	WorkloadVersion  string            `json:"workloadVersion"`
 	Predecessor      types.UID         `json:"predecessor,omitempty"`
 	StartedAt        time.Time         `json:"startedAt,omitempty"`
+	Sequence         uint64            `json:"sequence,omitempty"`
 	Binding          string            `json:"binding,omitempty"`
 	Labels           map[string]string `json:"labels,omitempty"`
 	StartOrdinal     int32             `json:"startOrdinal,omitempty"`
@@ -215,9 +216,9 @@ func (c *RolloutController) evaluateStatefulSetHealth(ctx context.Context, group
 	req := healthcheck.Request{RolloutGroup: group, Namespace: next.Namespace, TargetKind: "StatefulSet", TargetName: next.Name,
 		WorkloadUID: next.UID, RolloutRevision: healthWorkloadVersion(next), TargetLabels: next.Labels, TargetAnnotations: next.Annotations, EventTarget: next, Now: time.Now()}
 	predecessor := zone.Predecessor
-	// Select the latest started zone. The saved predecessor also detects lost history.
+	// Select the latest started zone by durable sequence, independent of clock changes. The saved predecessor also detects lost history.
 	for uid, previous := range state.Zones {
-		if uid != next.UID && !previous.StartedAt.IsZero() && (state.Zones[predecessor].StartedAt.IsZero() || previous.StartedAt.After(state.Zones[predecessor].StartedAt)) {
+		if uid != next.UID && !previous.StartedAt.IsZero() && (state.Zones[predecessor].StartedAt.IsZero() || previous.Sequence > state.Zones[predecessor].Sequence) {
 			predecessor = uid
 		}
 	}
@@ -355,8 +356,8 @@ func (c *RolloutController) captureHealthZone(ctx context.Context, group string,
 			}
 		}
 		for _, previous := range state.Zones {
-			if !previous.StartedAt.Before(zone.StartedAt) {
-				zone.StartedAt = previous.StartedAt.Add(time.Nanosecond)
+			if previous.Sequence >= zone.Sequence {
+				zone.Sequence = previous.Sequence + 1
 			}
 		}
 		for _, sts := range sets {
