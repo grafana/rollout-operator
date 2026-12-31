@@ -90,3 +90,15 @@ func TestEvaluatorNonPassingResults(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatDurationWritesPromQLUnits(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		2 * time.Hour:           "2h",
+		90 * time.Minute:        "90m",
+		3723 * time.Second:      "3723s",
+		1500 * time.Millisecond: "1500ms",
+		time.Millisecond:        "1ms",
+	} {
+		require.Equal(t, want, formatDuration(d), d.String())
+	}
+}

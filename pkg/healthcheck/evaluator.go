@@ -16,6 +16,14 @@ import (
 	"github.com/prometheus/common/model"
 )
 
+// The placeholders that a policy query can contain. The CRD rejects all others.
+const (
+	placeholderTargetMatchers = "${targetMatchers}"
+	placeholderRange          = "${range}"
+	placeholderCurrent        = "${current}"
+	placeholderBaseline       = "${baseline}"
+)
+
 // Querier abstracts the Prometheus instant-query API for tests.
 type Querier interface {
 	Query(ctx context.Context, query string, ts time.Time) (model.Value, v1.Warnings, error)
@@ -261,18 +269,20 @@ func formatFloat(f float64) string {
 	return "(" + strconv.FormatFloat(f, 'g', -1, 64) + ")"
 }
 
+// formatDuration writes d as a PromQL duration in the largest unit that divides it.
+// Parse rejects ranges that are not a whole number of milliseconds, so the
+// result always uses a unit that PromQL accepts.
 func formatDuration(d time.Duration) string {
-	// Prefer compact Prometheus-style durations for common values.
 	if d%time.Hour == 0 && d >= time.Hour {
-		return fmt.Sprintf("%dh", int(d/time.Hour))
+		return fmt.Sprintf("%dh", int64(d/time.Hour))
 	}
 	if d%time.Minute == 0 && d >= time.Minute {
-		return fmt.Sprintf("%dm", int(d/time.Minute))
+		return fmt.Sprintf("%dm", int64(d/time.Minute))
 	}
 	if d%time.Second == 0 && d >= time.Second {
-		return fmt.Sprintf("%ds", int(d/time.Second))
+		return fmt.Sprintf("%ds", int64(d/time.Second))
 	}
-	return d.String()
+	return fmt.Sprintf("%dms", d.Milliseconds())
 }
 
 // buildTargetMatchers returns matchers common to application and kube-state-metrics
