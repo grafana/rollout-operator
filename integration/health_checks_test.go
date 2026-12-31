@@ -52,17 +52,14 @@ func TestStatefulSetHealthChecksPauseAndResume(t *testing.T) {
 		_, err = api.AppsV1().StatefulSets(corev1.NamespaceDefault).Update(ctx, sts, metav1.UpdateOptions{})
 		require.NoError(t, err)
 	}
-	requireEventuallyPod(t, api, ctx, "mock-zone-a-0", expectNotReady(), expectVersion("2"))
-	makeMockReady(t, cluster, "mock-zone-a")
-	requireEventuallyPod(t, api, ctx, "mock-zone-a-0", expectReady(), expectVersion("2"))
-	// An explicit binding must hold the next zone even before its policy exists.
+	// An explicit missing binding holds even the first zone.
 	require.Eventually(t, func() bool {
 		events, err := api.CoreV1().Events(corev1.NamespaceDefault).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return false
 		}
 		for _, event := range events.Items {
-			if event.InvolvedObject.Name == "mock-zone-b" && event.Reason == "RolloutHealthCheckMisconfigured" {
+			if event.InvolvedObject.Name == "mock-zone-a" && event.Reason == "RolloutHealthCheckMisconfigured" {
 				return true
 			}
 		}
@@ -73,6 +70,9 @@ func TestStatefulSetHealthChecksPauseAndResume(t *testing.T) {
 	// Policy creation is picked up automatically; its unreachable endpoint then
 	// exercises the normal evaluator error path while the next zone stays held.
 	require.Eventually(t, func() bool { _, err = resource.Create(ctx, policy, metav1.CreateOptions{}); return err == nil }, time.Minute, time.Second, "health API must become available")
+	requireEventuallyPod(t, api, ctx, "mock-zone-a-0", expectNotReady(), expectVersion("2"))
+	makeMockReady(t, cluster, "mock-zone-a")
+	requireEventuallyPod(t, api, ctx, "mock-zone-a-0", expectReady(), expectVersion("2"))
 	// Events prove that the policy watch, gate, evaluator and event RBAC are active.
 	require.Eventually(t, func() bool {
 		events, err := api.CoreV1().Events(corev1.NamespaceDefault).List(ctx, metav1.ListOptions{})
@@ -98,6 +98,6 @@ func TestStatefulSetHealthChecksPauseAndResume(t *testing.T) {
 	requireEventuallyPod(t, api, ctx, "mock-zone-c-0", expectReady(), expectVersion("2"))
 	require.Eventually(t, func() bool {
 		sts, err := api.AppsV1().StatefulSets(corev1.NamespaceDefault).Get(ctx, "mock-zone-a", metav1.GetOptions{})
-		return err == nil && sts.Annotations["grafana.com/rollout-health-check-started-at"] == ""
+		return err == nil && sts.Annotations["grafana.com/rollout-health-check-baseline"] == ""
 	}, time.Minute, time.Second)
 }

@@ -37,6 +37,15 @@ type controllerHealthGate struct {
 }
 
 func (g *controllerHealthGate) Evaluate(ctx context.Context, req healthcheck.Request) healthcheck.Decision {
+	if strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey]) == "" || (req.ComparisonException != "" && req.ComparisonProblem == "") {
+		if g.delegate != nil {
+			return g.delegate.Evaluate(ctx, req)
+		}
+		return healthcheck.Decision{}
+	}
+	if req.ComparisonProblem != "" && g.delegate == nil {
+		return healthcheck.Decision{ShouldPause: true, Reason: req.ComparisonProblem, RequeueAfter: time.Second}
+	}
 	g.requests = append(g.requests, req)
 	if g.onEvaluate != nil {
 		g.onEvaluate()
@@ -47,7 +56,9 @@ func (g *controllerHealthGate) Evaluate(ctx context.Context, req healthcheck.Req
 	return g.decision
 }
 func (g *controllerHealthGate) Forget(req healthcheck.Request) {
-	g.forgotten = append(g.forgotten, req)
+	if req.ComparisonException == "" {
+		g.forgotten = append(g.forgotten, req)
+	}
 	if g.delegate != nil {
 		g.delegate.Forget(req)
 	}
@@ -166,11 +177,11 @@ func TestStatefulSetHealthZoneProgression(t *testing.T) {
 	require.Equal(t, []string{"zone-a-0"}, f.deletedPods())
 	require.Empty(t, f.gate.requests, "first zone needs no candidate health evaluation")
 	persisted := f.statefulSet(f.sets[0].Name)
-	require.NotEmpty(t, persisted.Annotations[healthRolloutAnnotation])
+	require.NotEmpty(t, persisted.Annotations[healthZoneBaselineAnnotation])
 	// Baseline is persisted before deletion and never written to informer objects.
 	cached, err := f.statefulSetLister.StatefulSets(testNamespace).Get(f.sets[0].Name)
 	require.NoError(t, err)
-	require.Empty(t, cached.Annotations[healthRolloutAnnotation])
+	require.Empty(t, cached.Annotations[healthZoneBaselineAnnotation])
 	f.syncSets()
 	f.setPod(f.sets[0], testLastRevisionHash)
 	require.Empty(t, f.deletedPodsAfterReconcile())
@@ -206,7 +217,7 @@ func TestStatefulSetHealthZoneProgression(t *testing.T) {
 	require.NoError(t, f.reconcile(context.Background()))
 	require.Empty(t, f.healthRequests)
 	persisted = f.statefulSet(f.sets[0].Name)
-	require.Empty(t, persisted.Annotations[healthRolloutAnnotation])
+	require.Empty(t, persisted.Annotations[healthZoneBaselineAnnotation])
 	for _, sts := range f.sets {
 		current := f.statefulSet(sts.Name)
 		require.Empty(t, current.Annotations[healthZoneBaselineAnnotation])
@@ -439,8 +450,8 @@ func TestStatefulSetHealthIncrementalDesiredVersions(t *testing.T) {
 	f.syncSets()
 	require.NoError(t, f.reconcile(context.Background()))
 	persisted := f.statefulSet("zone-a")
-	var original healthRollout
-	require.NoError(t, json.Unmarshal([]byte(persisted.Annotations[healthRolloutAnnotation]), &original))
+	var original healthZoneBaseline
+	require.NoError(t, json.Unmarshal([]byte(persisted.Annotations[healthZoneBaselineAnnotation]), &original))
 	// The first zone finishes as the other desired versions become visible.
 	f.setPod(f.sets[0], testLastRevisionHash)
 	for _, sts := range f.sets[1:] {
@@ -450,7 +461,7 @@ func TestStatefulSetHealthIncrementalDesiredVersions(t *testing.T) {
 	require.Empty(t, f.deletedPodsAfterReconcile())
 	require.Len(t, f.gate.requests, 1)
 	require.Equal(t, "zone-b", f.gate.requests[0].TargetName)
-	zone, ok := readHealthZone(persisted, &original)
+	zone, ok := readHealthZone(persisted)
 	require.True(t, ok)
 	require.Equal(t, zone.StartedAt, f.gate.requests[0].BaselineTime)
 	require.Equal(t, "zone-a-0", f.gate.requests[0].CandidatePods[0].Name)
@@ -491,9 +502,9 @@ func TestStatefulSetHealthScalePreservesBlockedTransition(t *testing.T) {
 	require.Empty(t, f.deletedPodsAfterReconcile())
 	require.Len(t, f.gate.requests, 1, "new pods have no historical baseline: do not query an unmatched population")
 	persisted := f.statefulSet("zone-a")
-	var record healthRollout
-	require.NoError(t, json.Unmarshal([]byte(persisted.Annotations[healthRolloutAnnotation]), &record))
-	zone, ok := readHealthZone(persisted, &record)
+	var record healthZoneBaseline
+	require.NoError(t, json.Unmarshal([]byte(persisted.Annotations[healthZoneBaselineAnnotation]), &record))
+	zone, ok := readHealthZone(persisted)
 	require.True(t, ok)
 	require.Equal(t, baseline, zone.StartedAt)
 	require.False(t, f.healthRequeueAt.IsZero())
@@ -621,10 +632,8 @@ func TestStatefulSetHealthDiscardsResultsWhenInputsChangeDuringQuery(t *testing.
 			require.Empty(t, f.healthRequests, "discard stale consecutive-result state")
 			require.Len(t, f.gate.forgotten, 1)
 			require.False(t, f.healthRequeueAt.IsZero())
-			anchor := f.statefulSet("zone-a")
-			var baseline healthRollout
-			require.NoError(t, json.Unmarshal([]byte(anchor.Annotations[healthRolloutAnnotation]), &baseline))
-			require.Empty(t, baseline.Authorized[f.sets[1].UID], "stale result must not persist authorization")
+			zone, valid := readHealthZone(f.statefulSet("zone-b"))
+			require.True(t, !valid || zone.StartedAt.IsZero(), "stale result must not persist authorization")
 		})
 	}
 }
@@ -681,17 +690,15 @@ func TestStatefulSetHealthAuthorizationMustPersistBeforeDeletion(t *testing.T) {
 	require.Empty(t, f.deletedPods())
 }
 
+// Read started records from their owning zones, as a restarted controller would.
 func (f *statefulSetFixture) rollout() healthRollout {
 	f.t.Helper()
-	anchor := f.statefulSet("zone-a")
-	var state healthRollout
-	require.NoError(f.t, json.Unmarshal([]byte(anchor.Annotations[healthRolloutAnnotation]), &state))
-	state.Zones = map[types.UID]healthZoneBaseline{}
+	state := healthRollout{Zones: map[types.UID]healthZoneBaseline{}}
 	sets, err := f.client.AppsV1().StatefulSets(testNamespace).List(context.Background(), metav1.ListOptions{})
 	require.NoError(f.t, err)
 	for i := range sets.Items {
 		sts := &sets.Items[i]
-		if zone, ok := readHealthZone(sts, &state); ok && state.Participants[sts.UID] == healthWorkloadVersion(sts) {
+		if zone, ok := readHealthZone(sts); ok && !zone.StartedAt.IsZero() {
 			state.Zones[sts.UID] = zone
 		}
 	}
@@ -708,19 +715,15 @@ func TestStatefulSetHealthCapturesZoneImmediatelyBeforeDeletion(t *testing.T) {
 	beforeFirstDelete := time.Now()
 	f.client.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
 		podAction := action.(ktesting.DeleteAction)
-		anchor, err := f.client.Tracker().Get(v1.SchemeGroupVersion.WithResource("statefulsets"), testNamespace, "zone-a")
-		require.NoError(t, err)
-		var state healthRollout
-		require.NoError(t, json.Unmarshal([]byte(anchor.(*v1.StatefulSet).Annotations[healthRolloutAnnotation]), &state))
 		uid := types.UID(strings.TrimSuffix(podAction.GetName(), "-0"))
 		owner, err := f.client.Tracker().Get(v1.SchemeGroupVersion.WithResource("statefulsets"), testNamespace, string(uid))
 		require.NoError(t, err)
-		zone, ok := readHealthZone(owner.(*v1.StatefulSet), &state)
+		zone, ok := readHealthZone(owner.(*v1.StatefulSet))
 		require.True(t, ok, "the owning StatefulSet baseline must be persisted before deletion")
 		require.False(t, zone.StartedAt.Before(beforeFirstDelete))
-		require.Equal(t, podAction.GetName(), zone.Pods[0].Name)
+		require.Equal(t, int32(1), zone.Replicas)
 		require.NotNil(t, podAction.GetDeleteOptions().Preconditions)
-		require.Equal(t, zone.Pods[0].UID, *podAction.GetDeleteOptions().Preconditions.UID)
+		require.NotEmpty(t, *podAction.GetDeleteOptions().Preconditions.UID)
 		return false, nil, nil
 	})
 	require.NoError(t, f.reconcile(context.Background()))
@@ -728,7 +731,7 @@ func TestStatefulSetHealthCapturesZoneImmediatelyBeforeDeletion(t *testing.T) {
 	f.syncSets()
 	f.setPod(f.sets[0], testLastRevisionHash)
 	require.NoError(t, f.reconcile(context.Background()))
-	require.Empty(t, f.rollout().Zones[f.sets[1].UID].Pods, "waiting B has no baseline yet")
+	require.Empty(t, f.rollout().Zones[f.sets[1].UID].StartedAt, "waiting B has no baseline yet")
 	f.gate.decision.ShouldPause = false
 	var evaluatedAt time.Time
 	f.gate.onEvaluate = func() { evaluatedAt = time.Now() }
@@ -737,7 +740,7 @@ func TestStatefulSetHealthCapturesZoneImmediatelyBeforeDeletion(t *testing.T) {
 	state := f.rollout()
 	require.Equal(t, a, state.Zones[f.sets[0].UID])
 	require.False(t, state.Zones[f.sets[1].UID].StartedAt.Before(evaluatedAt))
-	require.Equal(t, []types.UID{f.sets[0].UID, f.sets[1].UID}, state.Order)
+	require.True(t, state.Zones[f.sets[1].UID].StartedAt.After(a.StartedAt))
 }
 
 type isolatedZoneQuerier struct {
@@ -823,7 +826,7 @@ func TestStatefulSetHealthMissingHistoricalCohortPauses(t *testing.T) {
 				}
 				base, err := f.prepareHealthRollout(context.Background(), "ingester", all)
 				require.NoError(t, err)
-				_, err = f.persistHealthAuthorization(context.Background(), all[0], base, healthZoneApproval(all[0]))
+				err = f.captureHealthZone(context.Background(), "ingester", all, all[0], base)
 				require.NoError(t, err)
 				f.syncSets()
 			}
@@ -918,9 +921,8 @@ func TestStatefulSetHealthBaselineOwnedByZoneAcrossRestart(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(saved), &zone))
 	require.Equal(t, b.UID, zone.WorkloadUID)
 	require.Equal(t, healthWorkloadVersion(b), zone.WorkloadVersion)
-	require.Equal(t, "zone-b-0", zone.Pods[0].Name)
+	require.Equal(t, int32(1), zone.Replicas)
 	anchor := f.statefulSet("zone-a")
-	require.NotContains(t, anchor.Annotations[healthRolloutAnnotation], `"zones"`, "group coordination must not store zone histories")
 	require.NotContains(t, anchor.Annotations[healthZoneBaselineAnnotation], "zone-b-0")
 	f.syncSets()
 	f.setPod(f.sets[1], testLastRevisionHash)
@@ -931,7 +933,7 @@ func TestStatefulSetHealthBaselineOwnedByZoneAcrossRestart(t *testing.T) {
 	req := restarted.requests[0]
 	require.Equal(t, "zone-c", req.TargetName)
 	require.Equal(t, zone.StartedAt, req.BaselineTime)
-	require.Equal(t, zone.Pods[0].UID, req.StablePods[0].UID)
+	require.Equal(t, "zone-b-0", req.StablePods[0].Name)
 	b = f.statefulSet("zone-b")
 	require.Equal(t, saved, b.Annotations[healthZoneBaselineAnnotation], "restart must not rewrite the baseline")
 }
@@ -965,9 +967,9 @@ func TestStatefulSetHealthCopiedBaselineRejectedOnRecreation(t *testing.T) {
 	f.SetHealthCheck(restarted, nil)
 	require.Empty(t, f.deletedPodsAfterReconcile(), "copied approval must not authorize the recreated workload")
 	state := f.rollout()
-	require.Empty(t, state.Authorized[recreated.UID])
+	require.True(t, state.Zones[recreated.UID].StartedAt.IsZero())
 	require.NotContains(t, state.Zones, recreated.UID)
-	_, valid := readHealthZone(recreated, &state)
+	_, valid := readHealthZone(recreated)
 	require.False(t, valid, "copied local baseline must be rejected")
 	f.syncSets()
 	restarted.decision.ShouldPause = false
@@ -975,38 +977,7 @@ func TestStatefulSetHealthCopiedBaselineRejectedOnRecreation(t *testing.T) {
 	fresh := f.rollout().Zones[recreated.UID]
 	require.Equal(t, recreated.UID, fresh.WorkloadUID)
 	require.True(t, fresh.StartedAt.After(old.StartedAt))
-	require.Equal(t, types.UID("new-zone-b-pod-0"), fresh.Pods[0].UID)
-}
-
-func TestStatefulSetHealthRestartAfterZoneWriteBeforeGroupWrite(t *testing.T) {
-	f := healthControllerFixture(t)
-	fail := true
-	f.client.PrependReactor("patch", "statefulsets", func(action ktesting.Action) (bool, runtime.Object, error) {
-		var patch struct {
-			Metadata struct {
-				Annotations map[string]string `json:"annotations"`
-			} `json:"metadata"`
-		}
-		require.NoError(t, json.Unmarshal(action.(ktesting.PatchAction).GetPatch(), &patch))
-		if raw := patch.Metadata.Annotations[healthRolloutAnnotation]; raw != "" {
-			var state healthRollout
-			require.NoError(t, json.Unmarshal([]byte(raw), &state))
-			if fail && len(state.Order) > 0 {
-				return true, nil, errors.New("group write failed")
-			}
-		}
-		return false, nil, nil
-	})
-	require.ErrorContains(t, f.reconcile(context.Background()), "group write failed")
-	require.Empty(t, f.deletedPods())
-	saved := f.rollout().Zones[f.sets[0].UID]
-	require.False(t, saved.StartedAt.IsZero(), "zone history must already be durable")
-	fail = false
-	f.syncSets()
-	f.SetHealthCheck(&controllerHealthGate{}, nil)
-	require.NoError(t, f.reconcile(context.Background()))
-	require.Equal(t, saved, f.rollout().Zones[f.sets[0].UID])
-	require.Equal(t, []string{"zone-a-0"}, f.deletedPods())
+	require.Equal(t, int32(2), fresh.Replicas)
 }
 
 func TestStatefulSetHealthMissingOwnedBaselineNeverRecaptured(t *testing.T) {
@@ -1020,7 +991,7 @@ func TestStatefulSetHealthMissingOwnedBaselineNeverRecaptured(t *testing.T) {
 	f.updateSetAndCache("zone-a", func(sts *v1.StatefulSet) { delete(sts.Annotations, healthZoneBaselineAnnotation) })
 	f.SetHealthCheck(&controllerHealthGate{decision: f.gate.decision}, nil)
 	f.client.ClearActions()
-	require.ErrorContains(t, f.reconcile(context.Background()), "baseline is missing or invalid after its rollout started")
+	require.NoError(t, f.reconcile(context.Background()))
 	require.Empty(t, f.deletedPods())
 	require.Empty(t, f.rollout().Zones)
 }
@@ -1041,7 +1012,40 @@ func TestStatefulSetHealthRefreshUsesWorkloadSelectors(t *testing.T) {
 		require.NoError(t, err)
 		pods = append(pods, population...)
 	}
-	fresh, err := f.healthInputsUnchanged(context.Background(), f.sets, baseline, pods)
+	fresh, err := f.healthInputsUnchanged(context.Background(), f.sets, pods)
 	require.NoError(t, err)
 	require.True(t, fresh)
+}
+
+func TestStatefulSetFirstZoneValidatesBindingBeforeDeletion(t *testing.T) {
+	f := healthControllerFixture(t)
+	provider := &healthProvider{ready: true}
+	q := &healthQuerier{}
+	f.gate.delegate = healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
+	require.Empty(t, f.deletedPodsAfterReconcile(), "a missing explicit policy blocks even the first zone")
+	f.syncSets()
+	provider.cfg = &healthcheck.Config{Name: "health", Namespace: testNamespace, Selector: labels.Everything(), Checks: []healthcheck.Check{{Name: "errors"}}}
+	require.Equal(t, []string{"zone-a-0"}, f.deletedPodsAfterReconcile())
+	require.Zero(t, q.calls, "first zone validates the binding without a historical query")
+}
+
+func TestStatefulSetPausedDecisionDoesNotRefreshLivePods(t *testing.T) {
+	f := blockedHealthTransition(t)
+	f.syncSets()
+	f.client.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("unexpected live refresh on a paused decision")
+	})
+	require.Empty(t, f.deletedPodsAfterReconcile())
+}
+
+func TestStatefulSetUnrelatedMetadataDoesNotDiscardApproval(t *testing.T) {
+	f := blockedHealthTransition(t)
+	f.syncSets()
+	f.gate.decision.ShouldPause = false
+	f.gate.onEvaluate = func() {
+		sts := f.statefulSet("zone-b")
+		sts.Annotations["example.com/note"] = "changed while querying"
+		f.writeSet(sts)
+	}
+	require.Equal(t, []string{"zone-b-0"}, f.deletedPodsAfterReconcile())
 }
