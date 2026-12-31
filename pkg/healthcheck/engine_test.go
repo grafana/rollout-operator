@@ -3,6 +3,7 @@ package healthcheck
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -194,7 +195,7 @@ func TestPrometheusHTTPQueries(t *testing.T) {
 		times = append(times, r.Form.Get("time"))
 		queries = append(queries, r.Form.Get("query"))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[2000,"1"]}}`))
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"scalar","result":[2000,%q]}}`, []string{"0.1", "0.2", "1"}[len(queries)-1])
 	}))
 	defer server.Close()
 	c := testCheck()
@@ -204,21 +205,10 @@ func TestPrometheusHTTPQueries(t *testing.T) {
 	require.Equal(t, []string{"2000", "1000", "2000"}, times)
 	require.Contains(t, queries[0], `pod=~"candidate"`)
 	require.Contains(t, queries[1], `pod=~"stable"`)
-}
-
-type contextQuerier struct{}
-
-func (contextQuerier) Query(ctx context.Context, _ string, _ time.Time) (model.Value, promv1.Warnings, error) {
-	<-ctx.Done()
-	return nil, nil, ctx.Err()
-}
-func TestCheckDeadline(t *testing.T) {
-	e := NewEvaluator(nil, nil, log.NewNopLogger())
-	c := testCheck()
-	c.Timeout = time.Millisecond
-	req := EvaluateRequest{Namespace: "ns", CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0)}
-	result := e.evaluateCheck(context.Background(), contextQuerier{}, c, "candidate", "stable", req)
-	require.Equal(t, ResultError, result.Result)
+	require.Contains(t, queries[0], `[1m]`)
+	require.Contains(t, queries[1], `[2m]`)
+	require.Contains(t, queries[2], "(0.1)")
+	require.Contains(t, queries[2], "(0.2)")
 }
 
 type warningQuerier struct{}

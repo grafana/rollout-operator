@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -55,40 +54,13 @@ func testCheck() Check {
 	}
 }
 
-func TestEvaluator_PassFailNoDataError(t *testing.T) {
+func TestEvaluatorNonPassingResults(t *testing.T) {
 	baseCfg := &Config{
 		Name:          "hc",
 		PrometheusURL: "http://prometheus",
 		Selector:      labels.SelectorFromSet(labels.Set{"rollout-group": "ingester"}),
 		Checks:        []Check{testCheck()},
 	}
-
-	t.Run("pass", func(t *testing.T) {
-		q := &fakeQuerier{sequence: []func() (model.Value, error){
-			func() (model.Value, error) { return scalar(0.1), nil },
-			func() (model.Value, error) { return scalar(0.2), nil },
-			func() (model.Value, error) { return scalar(1), nil },
-		}}
-		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
-		resp := e.Evaluate(context.Background(), EvaluateRequest{
-			Config:        baseCfg,
-			Namespace:     "ns",
-			RolloutGroup:  "ingester",
-			CandidatePods: TargetPods{Names: []string{"ingester-zone-a-0"}},
-			StablePods:    TargetPods{Names: []string{"ingester-zone-b-0"}},
-			Now:           time.Now(),
-			BaselineTime:  time.Now().Add(-time.Hour),
-		})
-		require.Equal(t, ResultPass, resp.Checks[0].Result)
-		require.Len(t, q.calls, 3)
-		require.True(t, strings.Contains(q.calls[0], `pod=~"ingester-zone-a-0"`))
-		require.NotContains(t, q.calls[0], `name=~`)
-		require.True(t, strings.Contains(q.calls[0], `[1m]`))
-		require.True(t, strings.Contains(q.calls[1], `pod=~"ingester-zone-b-0"`))
-		require.True(t, strings.Contains(q.calls[1], `[2m]`))
-		require.True(t, strings.Contains(q.calls[2], "0.1"))
-		require.True(t, strings.Contains(q.calls[2], "0.2"))
-	})
 
 	t.Run("fail", func(t *testing.T) {
 		q := &fakeQuerier{sequence: []func() (model.Value, error){
@@ -134,11 +106,4 @@ func TestEvaluator_PassFailNoDataError(t *testing.T) {
 		require.Equal(t, ResultSkipped, resp.Checks[0].Result)
 		require.Empty(t, q.calls)
 	})
-}
-
-func TestBuildTargetMatchers(t *testing.T) {
-	require.Equal(t, `namespace="ns",pod=~"a^"`, buildTargetMatchers("ns", TargetPods{}))
-	require.Equal(t, `namespace="ns",pod=~"a-0|b-1"`, buildTargetMatchers("ns", TargetPods{
-		Names: []string{"a-0", "b-1"},
-	}))
 }

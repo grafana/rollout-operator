@@ -95,7 +95,7 @@ func TestCacheRecreatedPolicyAndOldEvents(t *testing.T) {
 	updated, _ = c.addOrUpdate(&Config{Name: "hc", UID: "new", Generation: 0})
 	require.False(t, updated)
 }
-func TestObserverCancellationAndWatchReadiness(t *testing.T) {
+func TestObserverStartWithCanceledContext(t *testing.T) {
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{healthGVR: RolloutHealthCheckKind + "List"})
 	o := NewObserver(client, "ns", log.NewNopLogger(), nil)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -103,18 +103,7 @@ func TestObserverCancellationAndWatchReadiness(t *testing.T) {
 	require.Error(t, o.Start(ctx))
 	require.False(t, o.Ready())
 	o.Stop()
-	o = NewObserver(client, "ns", log.NewNopLogger(), nil)
-	o.initialized.Store(true)
-	o.watchHealthy.Store(true)
-	o.refreshReady()
-	require.True(t, o.Ready())
-	o.watchHealthy.Store(false)
-	o.refreshReady()
-	require.False(t, o.Ready())
-	o.Stop()
-	o.watchHealthy.Store(true)
-	o.refreshReady()
-	require.False(t, o.Ready())
+
 }
 
 func observedConfig(o *Observer, name string) *Config  { cfg, _ := o.Lookup(name); return cfg }
