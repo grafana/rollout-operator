@@ -674,7 +674,7 @@ Depending on the failure scenario, the new leader may take time to start serving
 
 A `RolloutHealthCheck` is a namespaced policy. It defines PromQL checks that a workload must pass before the next rollout step starts.
 
-The operator contains the API, its validation, and a reusable engine that evaluates the checks. The StatefulSet controller can use the engine to gate zone progression.
+The operator contains the API, its validation, and a reusable engine that evaluates the checks. The StatefulSet controller and the phased Deployment controller can use the engine to gate zone progression.
 
 ### Install the API
 
@@ -889,7 +889,7 @@ A group gauge stays at 1 while one or more tracked workloads in the group have t
 
 The engine logs the result of each evaluation at info or warning level. It logs each passed check and the start of each evaluation at debug level.
 
-If `-health-check.enabled=true`, the operator starts the observer and gives the gate to the StatefulSet controller.
+If `-health-check.enabled=true`, the operator starts the observer. It gives the gate to the StatefulSet controller and to the phased Deployment controller. A phased Deployment without a binding uses predecessor readiness only.
 
 ### StatefulSet zone progression
 
@@ -990,11 +990,12 @@ A phased rollout updates zone Deployments in a fixed sequence, for example zone 
 The option installs these items:
 
 - Namespace-scoped permissions to get, list, watch, and patch Deployments.
+- Namespace-scoped permissions to get and list ReplicaSets.
 - Permissions to create and patch events.
 - A mutating webhook with `failurePolicy: Fail`.
 - The operator flag `-phased-deployments.enabled=true`.
 
-By default, the feature is off. It does not need `RolloutHealthCheck` resources or Prometheus. The controller uses predecessor readiness only.
+By default, the feature is off. It does not need `RolloutHealthCheck` resources or Prometheus. Without a health binding, the controller uses predecessor readiness only. See [Deployment health checks](#deployment-health-checks).
 
 The webhook lets only the authenticated service account of the operator complete a waiting gate. `-phased-deployments.controller-service-account` sets this account. The default is `rollout-operator` in the watched namespace. If you use custom manifests, set the flag to the name of your account. Restrict access to this account and its credentials.
 
@@ -1007,7 +1008,7 @@ Each participating Deployment must have these items:
 
 | Deployment | `grafana.com/rollout-depends-on` | Behavior |
 | --- | --- | --- |
-| `zone-a` | Absent | Starts normally. |
+| `zone-a` | Absent | Starts normally. With a health binding, it first waits for the baseline capture. |
 | `zone-b` | `zone-a` | Stays paused until its predecessor qualifies. |
 | `zone-c` | `zone-b` | Stays paused until its predecessor qualifies. |
 
@@ -1044,7 +1045,7 @@ These helpers do not query Prometheus. They do not replace the validation of the
 
 `NewPhasedDeploymentWebhook` creates an admission handler for CREATE requests and UPDATE requests on `apps/v1` Deployments. It does not handle the status and scale subresources.
 
-- The handler sets `spec.paused: true` on dependent zones.
+- The handler sets `spec.paused: true` on dependent zones and on health-bound first zones.
 - It sets the pause again while the gate waits. It also does this when a declarative client tries to remove the operator annotations.
 - It keeps unrelated annotations.
 - A dry-run request gets the same patch, without writes or other side effects.
@@ -1054,6 +1055,8 @@ The operator owns these annotations:
 - `grafana.com/rollout-dependency-gate`: a fingerprint of the shared revision, the pod template, and the normalized predecessor.
 - `grafana.com/rollout-dependency-phase`: `waiting` or `complete`.
 - `grafana.com/rollout-had-paused`: records if the operator must keep a manual pause when it releases its gate.
+- `grafana.com/rollout-deployment-health-baseline`: the historical pod names and UIDs of the zone, the baseline timestamp, the workload UID, and the rollout identity.
+- `grafana.com/rollout-deployment-health-initial`: a trusted creation marker for the first rollout. A caller cannot add it to an existing object.
 
 #### Completion
 
@@ -1067,7 +1070,11 @@ The operator keeps a manual `spec.paused: true` that existed before the gate. It
 
 While the operator holds `spec.paused: true`, a new write of the same value does not record a new manual pause. The operator keeps the manual-pause state from before the gate.
 
-To leave the ordering, remove the opt-in label or the dependency. The operator then releases only the pause that it set.
+To leave the ordering, remove the opt-in label or the dependency. The operator then releases only the pause that it set. A health-bound first zone still needs a baseline capture.
+
+A routine write of `spec.paused: false` does not remove a saved manual pause. To resume on purpose, set `grafana.com/rollout-resume-gate` to the exact current value of `grafana.com/rollout-dependency-gate`. Admission then records that the manual pause is no longer necessary. It keeps the gate pause until the readiness and health requirements pass.
+
+Admission keeps the resume request while the gate waits, to support webhook reinvocation. It removes the request on completion. A stale gate value cannot resume a different rollout.
 
 ### Bypass
 
@@ -1090,7 +1097,7 @@ Before a promotion, the controller does these steps:
 
 1. It reads a new snapshot of the namespace.
 2. It validates the linear chain.
-3. It checks the shared revision and the readiness of the immediate predecessor.
+3. It checks the shared revision, the readiness, and the bound health checks of the immediate predecessor.
 4. It patches the completion and the pause together. The patch has the UID and the resourceVersion of the target as preconditions.
 
 A concurrent change to the target causes a retry. Reads and writes across different Deployments are not one atomic Kubernetes transaction. The readiness of a predecessor can change after the controller reads it.
@@ -1109,6 +1116,133 @@ The controller emits a `RolloutPhase` Kubernetes event for each phase change. It
 | `rollout_operator_phased_deployment_bypass_active{deployment}` | 1 when new revisions of the Deployment can bypass predecessor readiness. |
 | `rollout_operator_phased_deployment_transitions_total{phase}` | The observed phase transitions. |
 
-The phases are `waiting`, `invalid`, `released`, `bypassed`, `paused`, `rolling`, and `ready`.
+The phases are `waiting`, `invalid`, `health-blocked`, `released`, `bypassed`, `paused`, `rolling`, and `ready`.
 
 The controller removes duplicate observations in memory. After a restart, the controller can emit an event or increment a counter again. The controller removes the metrics of a Deployment after a deletion or an opt-out. The metrics do not count a bypass that starts and expires between two observations of the controller.
+
+### Deployment health checks
+
+To enable health checks for phased Deployments, do these steps:
+
+1. Set `_config.rollout_phased_deployments_enabled: true` and `_config.rollout_health_check_enabled: true`.
+2. Set `grafana.com/rollout-health-check: <policy-name>` on each zone. The policy must be in the namespace of the Deployment. Its selector must match the labels of the Deployment.
+
+The binding describes the health of its own zone. The controller evaluates the binding before it releases the direct successor of the zone. To gate A → B → C on health, bind A and B. A binding on B only evaluates B before C. It does not apply a health policy to A.
+
+This rule is different from StatefulSets. For a StatefulSet, the binding of the successor evaluates the predecessor.
+
+#### Baseline capture
+
+Admission holds each health-bound zone paused before it starts, including zone A. After the predecessor of the zone qualifies, the controller does these steps:
+
+1. It takes a snapshot of the old Ready pods of the zone.
+2. It stores the baseline on the Deployment of the zone.
+3. It releases the pause.
+
+The controller verifies pod ownership through ReplicaSets and Deployment UIDs, not only through matching labels. Active populations exclude retained Failed and Succeeded pods. Active old pods and terminating pods still block a comparison.
+
+A manual pause delays the capture until you remove the pause. Baselines persist across operator restarts. The controller rejects copied history on a recreated workload.
+
+Admission protects the baseline from ordinary edits. Admission removes the baseline for a new rollout identity or an opt-out. A correction of a policy binding keeps valid history.
+
+#### Comparison
+
+After A finishes, B compares the current pod population of A with the old pod population of A. The old population uses the captured timestamp of A. After B finishes, C compares only B with the history of B. The controller captured that history immediately before B started.
+
+Old and new Deployment pods have different names. The saved record keeps the historical names, also after Kubernetes removes their ReplicaSet.
+
+#### Failures and binding errors
+
+- A failed check keeps the successor paused. The controller schedules retries at the policy deadlines of the shared engine. The retry delay is never longer than the normal reconciliation interval.
+- A missing, invalid, or mismatched explicit binding pauses the successor. The successor continues automatically after you correct the problem.
+- A bound zone also pauses if the operator runs without its health engine.
+- An unbound zone needs no policy CRD and no Prometheus.
+
+#### Policies with all checks disabled
+
+If each check in a valid matching policy has `disabled: true`, the successor can continue without historical data. This rule also applies when the history is missing or invalid, or when the population size changed. Predecessor readiness and ordering still apply.
+
+- A policy with one or more enabled checks needs valid history.
+- A missing, invalid, or mismatched policy never qualifies for this exception.
+- The shared engine decides if a comparison is necessary.
+- The controller validates a decision for a disabled policy again before it releases the successor.
+
+#### Fresh reads
+
+Before the controller accepts query results, it reads the target, the predecessor, and the current pod populations again. If one of them changed, the controller discards the result and clears the cached progress. These reads make the window for stale input smaller. They are not an atomic transaction across Kubernetes objects or policy updates.
+
+These values isolate the evaluation state: the workload UID, the revision, the successor identity, the baseline, and the current pod population. The controller forgets the state after one of these events:
+
+- Completion.
+- A bypass.
+- Removal of the binding.
+- An opt-out.
+- A deletion.
+- A replacement of the identity.
+
+The durable baseline records stay available for successors. A new identity replaces them, or an opt-out removes them.
+
+#### First deployment
+
+For a real first deployment, admission records a trusted creation marker. The controller allows successors when the new zone is Ready and Available and its explicit binding is valid. It does not query historical metrics and does not need a bypass. Admission removes the marker for a new rollout identity.
+
+These conditions do not qualify as a first deployment:
+
+- An empty pod list.
+- A scale to zero.
+- Missing annotations.
+- The first opt-in of an existing object.
+
+When an object opts in, admission discards a copied marker on it. Only an object that is already opted in, with a matching protected gate, keeps its marker. A recreated workload gets a new workload UID and a new initial rollout. It never inherits the history or the approval of the old object.
+
+#### Limits
+
+Later historical comparisons need a nonempty old population. They also need the same population size after the rollout. A scale change together with an upgrade can block the comparison. Do scaling as a separate step.
+
+The controller never creates missing history. It never uses the samples of a different zone. A rollout that already started cannot get a trustworthy baseline later. Bypass is an explicit escape. It does not create history for later successors.
+
+The last zone has no successor to hold. Thus this feature does not supply a health barrier after the last zone. It also does not monitor health continuously.
+
+### Rollback recovery from Git
+
+The operator never selects an older version and never changes `spec.template`. To roll back, do these steps:
+
+1. Restore the full previous pod template in the desired configuration.
+2. Set a new shared `grafana.com/rollout-revision` on all participating zones.
+3. Revert the pending templates in the later zones and in the unhealthy first zone.
+
+#### Recovery checkpoint
+
+Each health-bound Deployment has one `grafana.com/rollout-recovery-checkpoint` annotation. The controller owns this annotation.
+
+- Admission records the fingerprint of the previous pod template, the workload UID, and the upgrade identity.
+- Immediately before the zone starts, the controller adds the pod identities and the timestamp of the zone before the upgrade.
+- A later zone that did not start has a template checkpoint but no historical timestamp.
+
+The checkpoint is separate from the active rollout baseline.
+
+When a new desired identity returns to the exact template of the checkpoint, admission keeps the checkpoint. Admission also sets a protected `grafana.com/rollout-recovery-gate` for the new identity. Other template changes follow the normal rollout rules.
+
+Incoming user annotations cannot forge a recovery. They cannot copy the history of a different Deployment. Recreation and opt-out discard these records.
+
+#### Recovery behavior
+
+A recognized rollback can restore the requested previous version, also while the pods of the current version are NotReady or terminating. It uses the baseline of the saved previous version. It does not need a new baseline from broken pods.
+
+Manual pauses and predecessor ordering stay in force. When the restored zone becomes Ready and Available, its successors evaluate the recovery against its preserved history. A failed recovery health check holds the successors. It does not reverse or block the restoration that you requested in Git.
+
+A later zone that never started can complete without a restart of its pods, if it still has the exact requested previous pods. The controller records this unchanged population. It validates the policy binding and does not create an upgrade comparison. A changed population does not qualify for this exception.
+
+A recognized recovery can have no usable recorded history after its pods changed. In this case, the restoration still occurs. However, enabled checks cannot approve its successors without comparison data.
+
+#### Checkpoint size and retention
+
+- Each Deployment has one record for the previous version. The size of the record is proportional to the pod population.
+- A normal later upgrade replaces the record. It does not add to a release history.
+- A waiting or incomplete zone keeps its previous checkpoint through a new request that supersedes it.
+- A checkpoint records the previous configured version and its observations. It does not certify health permanently.
+- When you delete the object, Kubernetes removes its current annotations. The revision retention and backup retention of Kubernetes and etcd still apply.
+
+The checkpoint stores only pod identities and timestamps, not metric values. Prometheus retention is independent. Expired historical samples do not prevent a recognized restoration. The evaluation that follows uses the `onNoData` and `onError` actions of the policy. The operator never creates a pass result.
+
+Checkpoints exist only for transitions that this feature recorded. The operator does not recognize older versions without a protected checkpoint as recovery targets.
