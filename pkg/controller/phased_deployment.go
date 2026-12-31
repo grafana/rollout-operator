@@ -172,8 +172,8 @@ func (c *PhasedDeploymentController) reconcileDeployment(ctx context.Context, na
 		c.report(d, "invalid", err.Error())
 		return nil
 	}
-	deps, _ := phased.Dependencies(d)
-	if len(deps) == 0 {
+	deps, _ := phased.Predecessor(d)
+	if deps == "" {
 		c.reportProgress(d)
 		return nil
 	}
@@ -198,15 +198,13 @@ func (c *PhasedDeploymentController) reconcileDeployment(ctx context.Context, na
 		return err
 	}
 	if !active {
-		if err := phased.ValidateDependencies(d, byName); err != nil {
+		if err := phased.ValidateChain(d, byName); err != nil {
 			c.report(d, "invalid", err.Error())
 			return nil
 		}
-		for _, dependency := range deps {
-			if !phased.DependencyReady(byName[dependency], phased.Revision(d)) {
-				c.report(d, "waiting", "Waiting for predecessor "+dependency+" to finish the shared revision")
-				return nil
-			}
+		if deps != "" && !phased.DependencyReady(byName[deps], phased.Revision(d)) {
+			c.report(d, "waiting", "Waiting for predecessor "+deps+" to finish the shared revision")
+			return nil
 		}
 	}
 	// The API snapshot is consistent, but this is not a transaction with the

@@ -210,15 +210,15 @@ func TestPhasedDeploymentFreshSnapshotAndAdmissionResult(t *testing.T) {
 	require.Contains(t, f.reported["b"], "waiting")
 }
 
-func TestPhasedDeploymentMultiplePredecessorsAndDurableCompletion(t *testing.T) {
+func TestPhasedDeploymentDurableCompletion(t *testing.T) {
 	ctx := context.Background()
-	a, b, c := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a,c"), phasedTestDeployment("c", "")
-	c.Status.AvailableReplicas = 0
-	f := phasedTestController(t, a, b, c)
+	a, b := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a")
+	a.Status.AvailableReplicas = 0
+	f := phasedTestController(t, a, b)
 	got := f.reconcileZone(ctx, "b")
 	require.True(t, got.Spec.Paused)
-	c.Status.AvailableReplicas = 1
-	f.updateStatus(c)
+	a.Status.AvailableReplicas = 1
+	f.updateStatus(a)
 	got = f.reconcileZone(ctx, "b")
 	require.False(t, got.Spec.Paused)
 	// Completion survives process restart, scaling and subsequent predecessor degradation.
