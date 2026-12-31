@@ -215,13 +215,19 @@ func finishPhasedHealthRollout(t *testing.T, ctx context.Context, cluster *kindC
 		require.True(t, d.Spec.Paused)
 		requireEventuallyPod(t, api, ctx, original[zone], expectVersion("1"), expectReady())
 	}
+	// Missing explicit bindings hold the first zone too. Restoring the policy
+	// releases it without requiring historical metrics before its own update.
+	waitEvent("mock-zone-a", "RolloutHealthCheckMisconfigured")
+	assertHeld("mock-zone-a")
+	_, err := resource.Create(ctx, phasedHealthPolicy("mock-zone-a"), metav1.CreateOptions{})
+	require.NoError(t, err)
 	first := waitNewPod("mock-zone-a")
 	makeReady("mock-zone-a")
 	requireEventuallyPod(t, api, ctx, first, expectReady())
 	waitEvent("mock-zone-a", "RolloutHealthCheckMisconfigured")
 	assertHeld("mock-zone-b")
 	assertHeld("mock-zone-c")
-	for _, zone := range []string{"mock-zone-a", "mock-zone-b"} {
+	for _, zone := range []string{"mock-zone-b"} {
 		policy := phasedHealthPolicy(zone)
 		_, err := resource.Create(ctx, policy, metav1.CreateOptions{})
 		require.NoError(t, err)

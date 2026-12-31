@@ -129,9 +129,11 @@ type recoveryTestGate struct {
 	validations int
 }
 
-func (g *recoveryTestGate) ValidateBinding(context.Context, healthcheck.Request) healthcheck.Decision {
-	g.validations++
-	return g.decision
+func (g *recoveryTestGate) Evaluate(ctx context.Context, req healthcheck.Request) healthcheck.Decision {
+	if req.ComparisonException == healthcheck.UnchangedRecovery {
+		g.validations++
+	}
+	return g.controllerHealthGate.Evaluate(ctx, req)
 }
 
 func TestDeploymentRollbackUnchangedZoneDoesNotRestartOrInventHistory(t *testing.T) {

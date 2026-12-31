@@ -366,6 +366,9 @@ func TestDeploymentInitialRolloutValidatesBindingWithoutHistory(t *testing.T) {
 	provider := &healthProvider{ready: true}
 	engine := healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
 	f.SetHealthCheck(engine)
+	require.True(t, f.reconcileZone(ctx, "a").Spec.Paused, "first zone validates its explicit binding")
+	cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything(), Checks: []healthcheck.Check{{Name: "errors"}}}
+	provider.cfg = cfg
 	a = f.reconcileZone(ctx, "a")
 	baseline, err := deploymentBaseline(a)
 	require.NoError(t, err)
@@ -375,8 +378,8 @@ func TestDeploymentInitialRolloutValidatesBindingWithoutHistory(t *testing.T) {
 	a = f.deployment("a")
 	rs, pod := deploymentHealthPopulation(a, true)
 	f.createPopulation(rs, pod)
+	provider.cfg = nil
 	require.True(t, f.reconcileZone(ctx, "b").Spec.Paused, "first rollout must not silently bypass a missing explicit policy")
-	cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything()}
 	provider.cfg = cfg
 	for _, problem := range []string{"invalid", "selector", "namespace", "observer"} {
 		switch problem {
@@ -397,22 +400,6 @@ func TestDeploymentInitialRolloutValidatesBindingWithoutHistory(t *testing.T) {
 	}
 	require.False(t, f.reconcileZone(ctx, "b").Spec.Paused)
 	require.Zero(t, q.calls, "initial rollout validates configuration without querying historical data")
-}
-
-func (g *controllerHealthGate) ValidateBinding(ctx context.Context, req healthcheck.Request) healthcheck.Decision {
-	if gate, ok := g.delegate.(DeploymentHealthGate); ok {
-		return gate.ValidateBinding(ctx, req)
-	}
-	return g.decision
-}
-
-func (g *controllerHealthGate) ComparisonRequired(ctx context.Context, req healthcheck.Request) (bool, healthcheck.Decision) {
-	if inspector, ok := g.delegate.(interface {
-		ComparisonRequired(context.Context, healthcheck.Request) (bool, healthcheck.Decision)
-	}); ok {
-		return inspector.ComparisonRequired(ctx, req)
-	}
-	return true, healthcheck.Decision{}
 }
 
 func TestDeploymentHealthIgnoresRetainedTerminalPods(t *testing.T) {
@@ -543,33 +530,6 @@ func TestExistingZeroReplicaDeploymentDoesNotAcquireInitialException(t *testing.
 	f.createDeployment(phasedTestDeployment("b", "a"))
 	require.True(t, f.reconcileZone(ctx, "b").Spec.Paused)
 	require.Empty(t, recording.requests)
-}
-
-type deploymentPolicyProvider map[string]*healthcheck.Config
-
-func (p deploymentPolicyProvider) Lookup(name string) (*healthcheck.Config, error) {
-	return p[name], nil
-}
-
-func TestDeploymentDisabledPolicyRecheckedAfterOtherQuery(t *testing.T) {
-	ctx := context.Background()
-	a, z, b := deploymentHealthZone("a", ""), deploymentHealthZone("z", ""), phasedTestDeployment("b", "a,z")
-	addDeploymentHistory(t, a, time.Now().Add(-time.Hour))
-	delete(a.Annotations, phased.HealthBaselineAnnotation)
-	addDeploymentHistory(t, z, time.Now().Add(-time.Hour))
-	z.Annotations[config.RolloutHealthCheckAnnotationKey] = "other"
-	ar, ap := deploymentHealthPopulation(a, true)
-	zr, zp := deploymentHealthPopulation(z, true)
-	f := phasedTestController(t, a, z, b, ar, ap, zr, zp)
-	disabled := &healthcheck.Config{Name: "health", Namespace: "test", UID: "one", Selector: labels.Everything(), Checks: []healthcheck.Check{{Name: "check", Disabled: true}}}
-	enabled := &healthcheck.Config{Name: "other", Namespace: "test", UID: "two", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "check", Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, RequiredSuccesses: 1, Interval: time.Second}}}
-	q := &healthQuerier{pass: true, onQuery: func() { disabled.Checks[0].Disabled = false }}
-	engine := healthcheck.NewGate(deploymentPolicyProvider{"health": disabled, "other": enabled}, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
-	f.SetHealthCheck(engine)
-	require.NoError(t, f.reconcileDeployment(ctx, "b"))
-	require.Positive(t, q.calls)
-	require.True(t, f.deployment("b").Spec.Paused, "A's policy was enabled while Z queried; its missing history must block")
-	require.Empty(t, f.healthRequests["b"])
 }
 
 func TestDeploymentPopulationReadsUseWorkloadSelector(t *testing.T) {

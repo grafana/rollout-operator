@@ -9,7 +9,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -17,6 +16,12 @@ import (
 	"github.com/grafana/rollout-operator/pkg/healthcheck"
 	"github.com/grafana/rollout-operator/pkg/phased"
 )
+
+type healthBaselinePod struct {
+	Name string    `json:"name"`
+	UID  types.UID `json:"uid"`
+	Zone string    `json:"zone,omitempty"`
+}
 
 // Each zone owns its historical population. Pod names change across Deployment
 // revisions, so history cannot be reconstructed from the current ReplicaSet.
@@ -30,17 +35,9 @@ type deploymentHealthBaseline struct {
 	Pods           []healthBaselinePod `json:"pods"`
 }
 
-// DeploymentHealthGate makes policy inspection part of the controller contract.
-// Initial rollouts validate bindings; enabled comparisons also require history.
-type DeploymentHealthGate interface {
-	HealthGate
-	ValidateBinding(context.Context, healthcheck.Request) healthcheck.Decision
-	ComparisonRequired(context.Context, healthcheck.Request) (bool, healthcheck.Decision)
-}
-
 // SetHealthCheck must be called before Start. An explicit binding fails closed
 // when no engine is configured; unbound Deployments need no health-check API.
-func (c *PhasedDeploymentController) SetHealthCheck(gate DeploymentHealthGate) { c.healthGate = gate }
+func (c *PhasedDeploymentController) SetHealthCheck(gate HealthGate) { c.healthGate = gate }
 
 func (c *PhasedDeploymentController) nextReconcileDelay() time.Duration {
 	delay := c.interval
@@ -57,23 +54,17 @@ func (c *PhasedDeploymentController) nextReconcileDelay() time.Duration {
 }
 
 func (c *PhasedDeploymentController) forgetHealth(name string) {
-	for _, req := range c.healthRequests[name] {
-		if c.healthGate != nil {
-			c.healthGate.Forget(req)
-		}
+	if req, ok := c.healthRequests[name]; ok && c.healthGate != nil {
+		c.healthGate.Forget(req)
 	}
 	delete(c.healthRequests, name)
 }
 
-func (c *PhasedDeploymentController) rememberHealth(name, dependency string, req healthcheck.Request) {
-	if c.healthRequests[name] == nil {
-		c.healthRequests[name] = map[string]healthcheck.Request{}
-	}
-	if old, ok := c.healthRequests[name][dependency]; ok &&
-		(old.WorkloadUID != req.WorkloadUID || old.RolloutRevision != req.RolloutRevision || old.RolloutStep != req.RolloutStep) {
+func (c *PhasedDeploymentController) rememberHealth(name string, req healthcheck.Request) {
+	if old, ok := c.healthRequests[name]; ok && (old.WorkloadUID != req.WorkloadUID || old.RolloutRevision != req.RolloutRevision || old.RolloutStep != req.RolloutStep) {
 		c.healthGate.Forget(old)
 	}
-	c.healthRequests[name][dependency] = req
+	c.healthRequests[name] = req
 }
 
 func deploymentBaseline(d *appsv1.Deployment) (*deploymentHealthBaseline, error) {
@@ -227,123 +218,83 @@ func (c *PhasedDeploymentController) persistDeploymentBaseline(ctx context.Conte
 	return nil
 }
 
-func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, target *appsv1.Deployment, deps []string, deployments map[string]*appsv1.Deployment) (bool, error) {
-	pending := false
-	populations := map[string][]*corev1.Pod{}
-	skipped := map[string]healthcheck.Request{}
-	for _, name := range deps {
-		d := deployments[name]
-		if !phased.HasHealthBinding(d) {
-			if req, ok := c.healthRequests[target.Name][name]; ok {
-				if c.healthGate != nil {
-					c.healthGate.Forget(req)
-				}
-				delete(c.healthRequests[target.Name], name)
-			}
-			continue
-		}
-		if c.healthGate == nil {
-			c.report(target, "health-blocked", "Health checks are bound but the health-check engine is disabled")
-			return false, nil
-		}
+func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, target *appsv1.Deployment, predecessor string, deployments map[string]*appsv1.Deployment) (bool, error) {
+	d := deployments[predecessor]
+	exception := healthcheck.ComparisonException("")
+	if predecessor == "" {
+		d = target
+		exception = healthcheck.FirstZone
+	}
+	if !phased.HasHealthBinding(d) {
+		c.forgetHealth(target.Name)
+		return true, nil
+	}
+	if c.healthGate == nil {
+		c.report(target, "health-blocked", "Health checks are bound but the health-check engine is disabled")
+		return false, nil
+	}
+	req := healthcheck.Request{
+		Namespace: d.Namespace, TargetKind: "Deployment", TargetName: d.Name, WorkloadUID: d.UID,
+		RolloutGroup: "deployment/" + d.Namespace + "/" + d.Name, RolloutRevision: phased.Revision(d),
+		TargetLabels: d.Labels, TargetAnnotations: d.Annotations, EventTarget: d, Now: c.now(), ComparisonException: exception,
+	}
+	var pods []*corev1.Pod
+	if predecessor != "" {
 		baseline, baselineErr := deploymentBaseline(d)
-		pods, podsErr := c.deploymentPods(ctx, d, true)
-		var stable []*corev1.Pod
-		var baselineTime time.Time
-		if baseline != nil {
-			baselineTime = baseline.StartedAt
+		var podsErr error
+		pods, podsErr = c.deploymentPods(ctx, d, true)
+		switch {
+		case baselineErr != nil:
+			req.ComparisonProblem = baselineErr.Error()
+		case podsErr != nil:
+			req.ComparisonProblem = podsErr.Error()
+		case baseline.HistoryMissing:
+			req.ComparisonProblem = "Zone " + d.Name + " was restored without historical comparison data"
+		case baseline.Unchanged && healthDigest(deploymentPodIdentities(pods)) != healthDigest(baseline.Pods):
+			req.ComparisonProblem = "Zone " + d.Name + " changed after its unchanged recovery was recorded"
+		case baseline.Initial:
+			req.ComparisonException = healthcheck.InitialDeployment
+		case baseline.Unchanged:
+			req.ComparisonException = healthcheck.UnchangedRecovery
+		case len(pods) == 0 || len(pods) != len(baseline.Pods):
+			req.ComparisonProblem = "Zone " + d.Name + " has no matching pre-rollout population; enabled checks require history"
+		default:
+			req.CandidatePods, req.BaselineTime = pods, baseline.StartedAt
 			for _, pod := range baseline.Pods {
-				stable = append(stable, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: d.Namespace, UID: pod.UID, Labels: map[string]string{corev1.LabelTopologyZone: pod.Zone}}})
+				req.StablePods = append(req.StablePods, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: d.Namespace}})
 			}
-		}
-		targetGate, _ := phased.GateID(target)
-		var identities []healthBaselinePod
-		for _, pod := range pods {
-			identities = append(identities, healthBaselinePod{Name: pod.Name, UID: pod.UID, Zone: pod.Labels[corev1.LabelTopologyZone]})
-		}
-		req := healthcheck.Request{
-			Namespace: d.Namespace, TargetKind: "Deployment", TargetName: d.Name, WorkloadUID: d.UID,
-			RolloutGroup: "deployment/" + d.Namespace + "/" + d.Name, RolloutRevision: phased.Revision(d),
-			RolloutStep:  healthDigest([]interface{}{target.UID, targetGate, d.Annotations[phased.HealthBaselineAnnotation], identities, d.Labels, d.Annotations[config.RolloutHealthCheckAnnotationKey]}),
-			TargetLabels: d.Labels, TargetAnnotations: d.Annotations, EventTarget: d,
-			CandidatePods: pods, StablePods: stable, BaselineTime: baselineTime, Now: c.now(),
-		}
-		c.rememberHealth(target.Name, name, req)
-		required, decision := c.healthGate.ComparisonRequired(ctx, req)
-		if !decision.ShouldPause && !required {
-			// Explicit all-disabled policies do not need comparison inputs.
-			skipped[name] = req
-		} else if !decision.ShouldPause {
-			if baselineErr != nil || podsErr != nil {
-				c.forgetHealth(target.Name)
-				problem := baselineErr
-				if problem == nil {
-					problem = podsErr
-				}
-				c.report(target, "health-blocked", problem.Error())
-				return false, nil
-			}
-			if baseline.HistoryMissing {
-				c.forgetHealth(target.Name)
-				c.report(target, "health-blocked", "Zone "+name+" was restored without historical comparison data")
-				return false, nil
-			}
-			if baseline.Unchanged {
-				if healthDigest(identities) != healthDigest(baseline.Pods) {
-					c.forgetHealth(target.Name)
-					c.report(target, "health-blocked", "Zone "+name+" changed after its unchanged recovery was recorded")
-					return false, nil
-				}
-			}
-			populations[name] = pods
-			if !baseline.Initial && !baseline.Unchanged && (len(pods) != len(baseline.Pods) || len(pods) == 0) {
-				c.forgetHealth(target.Name)
-				c.report(target, "health-blocked", "Zone "+name+" has no matching pre-rollout population; enabled checks require history")
-				return false, nil
-			}
-			if baseline.Initial || baseline.Unchanged {
-				decision = c.healthGate.ValidateBinding(ctx, req)
-			} else {
-				decision = c.healthGate.Evaluate(ctx, req)
-			}
-		}
-		if decision.RequeueAfter > 0 {
-			deadline := c.now().Add(decision.RequeueAfter)
-			if c.healthDeadline.IsZero() || deadline.Before(c.healthDeadline) {
-				c.healthDeadline = deadline
-			}
-		}
-		if decision.ShouldPause {
-			pending = true
-			c.report(target, "health-blocked", "Zone "+name+": "+decision.Reason)
 		}
 	}
-	if ctx.Err() != nil {
-		c.forgetHealth(target.Name)
-		return false, ctx.Err()
+	targetGate, _ := phased.GateID(target)
+	req.RolloutStep = healthDigest([]interface{}{target.UID, targetGate, d.Annotations[phased.HealthBaselineAnnotation], deploymentPodIdentities(pods), d.Labels, d.Annotations[config.RolloutHealthCheckAnnotationKey]})
+	c.rememberHealth(target.Name, req)
+	decision := c.healthGate.Evaluate(ctx, req)
+	if decision.RequeueAfter > 0 {
+		deadline := c.now().Add(decision.RequeueAfter)
+		if c.healthDeadline.IsZero() || deadline.Before(c.healthDeadline) {
+			c.healthDeadline = deadline
+		}
 	}
-	if err := c.revalidateDeployments(ctx, deployments, append([]string{target.Name}, deps...)); err != nil {
-		c.forgetHealth(target.Name)
-		return false, err
+	if decision.ShouldPause {
+		c.report(target, "health-blocked", "Zone "+d.Name+": "+decision.Reason)
+		return false, nil
 	}
-	for name, previous := range populations {
-		current, err := c.deploymentPods(ctx, deployments[name], true)
-		if err != nil || healthDigest(current) != healthDigest(previous) {
+	if pods != nil {
+		current, err := c.deploymentPods(ctx, d, true)
+		if err != nil || healthPodInputs(current) != healthPodInputs(pods) {
 			c.forgetHealth(target.Name)
-			return false, fmt.Errorf("zone %s pod inputs changed during health evaluation", name)
+			return false, fmt.Errorf("zone %s pod inputs changed during health evaluation", d.Name)
 		}
 	}
-	// A different predecessor may have taken time to query. Do not release on
-	// an all-disabled policy that was enabled or invalidated in the meantime.
-	for name, req := range skipped {
-		required, decision := c.healthGate.ComparisonRequired(ctx, req)
-		if required || decision.ShouldPause {
-			c.forgetHealth(target.Name)
-			c.report(target, "health-blocked", "Zone "+name+" policy changed before release")
-			return false, nil
-		}
+	return true, nil
+}
+
+func deploymentPodIdentities(pods []*corev1.Pod) []healthBaselinePod {
+	var identities []healthBaselinePod
+	for _, pod := range pods {
+		identities = append(identities, healthBaselinePod{Name: pod.Name, UID: pod.UID, Zone: pod.Labels[corev1.LabelTopologyZone]})
 	}
-	return !pending, nil
+	return identities
 }
 
 // Fresh reads narrow the stale-input window. Kubernetes does not provide an
@@ -361,9 +312,18 @@ func (c *PhasedDeploymentController) revalidateDeployments(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		if !equality.Semantic.DeepEqual(old, current) {
+		if deploymentHealthInputs(old) != deploymentHealthInputs(current) {
 			return fmt.Errorf("deployment %s changed before release", name)
 		}
+		old.ResourceVersion = current.ResourceVersion
 	}
 	return nil
+}
+
+func deploymentHealthInputs(d *appsv1.Deployment) string {
+	return healthDigest([]interface{}{d.UID, d.DeletionTimestamp, d.Spec.Template, d.Spec.Selector, d.Spec.Replicas, d.Spec.Paused, d.Labels,
+		phased.Revision(d), d.Annotations[config.RolloutDependenciesAnnotationKey], d.Annotations[config.RolloutHealthCheckAnnotationKey],
+		d.Annotations[config.RolloutBypassUntilAnnotationKey], d.Annotations[config.RolloutDependencyGateAnnotationKey], d.Annotations[config.RolloutDependencyPhaseAnnotationKey],
+		d.Annotations[config.RolloutHadPausedAnnotationKey], d.Annotations[phased.ResumeGateAnnotation], d.Annotations[phased.HealthBaselineAnnotation],
+		d.Annotations[phased.HealthInitialRolloutAnnotation], d.Annotations[phased.RecoveryGateAnnotation], d.Annotations[phased.RecoveryCheckpointAnnotation], phased.IsFullyRolledOut(d)})
 }
