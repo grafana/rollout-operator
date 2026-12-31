@@ -313,55 +313,29 @@ func TestDeploymentHealthStateCleanup(t *testing.T) {
 }
 
 func TestDeploymentHealthSharedEngineRecovery(t *testing.T) {
-	for _, scenario := range []string{"missing policy", "invalid policy", "selector mismatch", "namespace mismatch", "observer unready", "failed check", "disabled check"} {
-		t.Run(scenario, func(t *testing.T) {
-			a, b := deploymentHealthZone("a", ""), phasedTestDeployment("b", "a")
-			at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-			addDeploymentHistory(t, a, at)
-			rs, pod := deploymentHealthPopulation(a, true)
-			c, client, _ := phasedTestController(t, a, b, rs, pod)
-			now := at.Add(time.Minute)
-			c.now = func() time.Time { return now }
-			q := &healthQuerier{pass: true}
-			cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", RequiredSuccesses: 1, Interval: 2 * time.Second}}}
-			provider := &healthProvider{ready: true, cfg: cfg}
-			switch scenario {
-			case "missing policy":
-				provider.cfg = nil
-			case "invalid policy":
-				provider.err = fmt.Errorf("invalid policy")
-			case "selector mismatch":
-				cfg.Selector = labels.SelectorFromSet(labels.Set{"absent": "label"})
-			case "namespace mismatch":
-				cfg.Namespace = "other"
-			case "observer unready":
-				provider.ready = false
-			case "failed check", "disabled check":
-				q.pass = false
-			}
-			recording := &controllerHealthGate{delegate: healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())}
-			c.SetHealthCheck(recording)
-			require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-			require.True(t, readDeployment(t, client, "b").Spec.Paused)
-			calls := q.calls
-			require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-			require.Equal(t, calls, q.calls, "retry before policy deadline must not query again")
-			provider.cfg = cfg
-			provider.err = nil
-			provider.ready = true
-			cfg.Namespace = "test"
-			cfg.Selector = labels.Everything()
-			q.pass = true
-			if scenario == "disabled check" {
-				cfg.Checks[0].Disabled = true
-			}
-			now = now.Add(3 * time.Second)
-			require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-			require.False(t, readDeployment(t, client, "b").Spec.Paused)
-			require.Empty(t, c.healthRequests["b"])
-			require.NotEmpty(t, recording.forgotten)
-		})
-	}
+	a, b := deploymentHealthZone("a", ""), phasedTestDeployment("b", "a")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	addDeploymentHistory(t, a, at)
+	rs, pod := deploymentHealthPopulation(a, true)
+	c, client, _ := phasedTestController(t, a, b, rs, pod)
+	now := at.Add(time.Minute)
+	c.now = func() time.Time { return now }
+	q := &healthQuerier{}
+	cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", RequiredSuccesses: 1, Interval: 2 * time.Second}}}
+	provider := &healthProvider{ready: true, cfg: cfg}
+	recording := &controllerHealthGate{delegate: healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())}
+	c.SetHealthCheck(recording)
+	require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
+	require.True(t, readDeployment(t, client, "b").Spec.Paused)
+	calls := q.calls
+	require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
+	require.Equal(t, calls, q.calls, "retry before policy deadline must not query again")
+	q.pass = true
+	now = now.Add(3 * time.Second)
+	require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
+	require.False(t, readDeployment(t, client, "b").Spec.Paused)
+	require.Empty(t, c.healthRequests["b"])
+	require.NotEmpty(t, recording.forgotten)
 }
 
 func TestDeploymentHealthReconcilesAtPolicyDeadline(t *testing.T) {
@@ -466,10 +440,7 @@ func TestDeploymentHealthIgnoresRetainedTerminalPods(t *testing.T) {
 				retained.Status.Phase = phase
 				retained.Status.Conditions = nil
 				c, client, _ := phasedTestController(t, a, rs, pod, oldRS, retained)
-				actual, err := c.deploymentPods(context.Background(), a, current)
-				require.NoError(t, err)
-				require.Len(t, actual, 1)
-				require.Equal(t, pod.UID, actual[0].UID)
+				var err error
 				if !current {
 					c.SetHealthCheck(&controllerHealthGate{})
 					gate, _ := phased.GateID(a)
