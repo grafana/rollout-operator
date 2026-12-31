@@ -2,6 +2,7 @@
 
 ## main / unreleased
 
+* [FEATURE] Add an opt-in controller that releases phased Deployment zones in predecessor order. Set `_config.rollout_phased_deployments_enabled: true` to use it. #590
 * [FEATURE] Add primitives for phased Deployment rollouts: the `phased` package and an admission handler. #580
 * [FEATURE] Gate StatefulSet zone progression on rollout health checks. Set `-health-check.enabled=true` to use this feature. #579
 * [FEATURE] Add a reusable health-check engine: a policy observer, a Prometheus evaluator, and a rollout gate. #578

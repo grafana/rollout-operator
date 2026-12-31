@@ -981,7 +981,22 @@ These reads and the approval patch are not one atomic transaction. A different o
 
 A phased rollout updates zone Deployments in a fixed sequence, for example zone A, then zone B, then zone C. Each zone is a separate Deployment. A zone does not need its own canary Deployment.
 
-This release adds the `phased` package and an admission handler for phased Deployments. The operator does not use them. This release adds no endpoint, no webhook configuration, no Deployment controller, no RBAC rules, and no flag. The current manifests do not enable this behavior.
+### Enable phased rollouts
+
+1. Set `_config.rollout_phased_deployments_enabled: true` in the Jsonnet library. This option needs `rollout_operator_webhooks_enabled: true`, because the webhook uses TLS.
+2. Install and verify the operator and the webhook.
+3. Opt in the workloads. The controller cannot reverse a rollout that started without admission protection.
+
+The option installs these items:
+
+- Namespace-scoped permissions to get, list, watch, and patch Deployments.
+- Permissions to create and patch events.
+- A mutating webhook with `failurePolicy: Fail`.
+- The operator flag `-phased-deployments.enabled=true`.
+
+By default, the feature is off. It does not need `RolloutHealthCheck` resources or Prometheus. The controller uses predecessor readiness only.
+
+The webhook lets only the authenticated service account of the operator complete a waiting gate. `-phased-deployments.controller-service-account` sets this account. The default is `rollout-operator` in the watched namespace. If you use custom manifests, set the flag to the name of your account. Restrict access to this account and its credentials.
 
 ### Configure the zones
 
@@ -990,7 +1005,7 @@ Each participating Deployment must have these items:
 - The label `grafana.com/rollout-phased: "true"`.
 - The annotation `grafana.com/rollout-revision`. All zones must have the same value for one rollout attempt.
 
-| Deployment | `grafana.com/rollout-depends-on` | Behavior when enabled |
+| Deployment | `grafana.com/rollout-depends-on` | Behavior |
 | --- | --- | --- |
 | `zone-a` | Absent | Starts normally. |
 | `zone-b` | `zone-a` | Stays paused until its predecessor qualifies. |
@@ -1042,7 +1057,7 @@ The operator owns these annotations:
 
 #### Completion
 
-The runtime wiring must supply the authenticated service-account username of the controller. Outside an active bypass, only that identity can change a stored `waiting` gate to `complete`. The completion must match the current gate. The controller must update the completion and `spec.paused` together, with a resourceVersion precondition.
+The operator supplies the authenticated service-account username of the controller to the handler. Outside an active bypass, only that identity can change a stored `waiting` gate to `complete`. The completion must match the current gate. The controller updates the completion and `spec.paused` together, with a resourceVersion precondition.
 
 An ordinary manifest update cannot forge a completion. A CREATE request and an initial opt-in cannot get a completion from the caller or from an older object.
 
@@ -1065,4 +1080,35 @@ To leave the ordering, remove the opt-in label or the dependency. The operator t
 - After the bypass expires, a new revision or a changed predecessor gets normal gating.
 - Admission rejects an invalid timestamp.
 
-Approval comes from the stored state. A completion from the caller cannot use an expired bypass to skip the gate. This rule applies to CREATE requests, to recreations, and to unapproved updates. The controller must use the same rules for bypass.
+Approval comes from the stored state. A completion from the caller cannot use an expired bypass to skip the gate. This rule applies to CREATE requests, to recreations, and to unapproved updates. The controller uses the same rules for bypass.
+
+### Controller lifecycle and observability
+
+The controller runs only in the active operator, together with the StatefulSet controller. A Deployment watch starts each reconciliation. Periodic retries handle failures and bypass expiry.
+
+Before a promotion, the controller does these steps:
+
+1. It reads a new snapshot of the namespace.
+2. It validates the linear chain.
+3. It checks the shared revision and the readiness of the immediate predecessor.
+4. It patches the completion and the pause together. The patch has the UID and the resourceVersion of the target as preconditions.
+
+A concurrent change to the target causes a retry. Reads and writes across different Deployments are not one atomic Kubernetes transaction. The readiness of a predecessor can change after the controller reads it.
+
+After completion, the same rollout identity can finish, also if its predecessor becomes unhealthy later. The controller gates each new identity again. Manual pauses stay.
+
+A missing predecessor or an invalid chain blocks promotion. Promotion continues automatically after you correct the problem. A predecessor that Kubernetes is deleting is never ready.
+
+#### Events and metrics
+
+The controller emits a `RolloutPhase` Kubernetes event for each phase change. It emits a Warning event for an invalid configuration and for an active bypass that it observes.
+
+| Metric | Description |
+| --- | --- |
+| `rollout_operator_phased_deployment_phase{deployment,phase}` | 1 for the current phase of each Deployment. |
+| `rollout_operator_phased_deployment_bypass_active{deployment}` | 1 when new revisions of the Deployment can bypass predecessor readiness. |
+| `rollout_operator_phased_deployment_transitions_total{phase}` | The observed phase transitions. |
+
+The phases are `waiting`, `invalid`, `released`, `bypassed`, `paused`, `rolling`, and `ready`.
+
+The controller removes duplicate observations in memory. After a restart, the controller can emit an event or increment a counter again. The controller removes the metrics of a Deployment after a deletion or an opt-out. The metrics do not count a bypass that starts and expires between two observations of the controller.
