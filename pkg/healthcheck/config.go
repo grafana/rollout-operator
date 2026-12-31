@@ -18,11 +18,6 @@ const (
 	RolloutHealthChecksSpecGroup = "rollout-operator.grafana.com"
 	RolloutHealthChecksVersion   = "v1"
 
-	placeholderTargetMatchers = "${targetMatchers}"
-	placeholderRange          = "${range}"
-	placeholderCurrent        = "${current}"
-	placeholderBaseline       = "${baseline}"
-
 	defaultCurrentRange      = 5 * time.Minute
 	defaultBaselineRange     = 10 * time.Minute
 	defaultTimeout           = 10 * time.Second
@@ -30,7 +25,7 @@ const (
 	defaultRequiredSuccesses = 1
 )
 
-// ResultAction controls explicitly permitted progression without a measurement.
+// ResultAction tells the gate what to do when a check has no measurement.
 type ResultAction string
 
 const (
@@ -38,8 +33,9 @@ const (
 	ActionProceed ResultAction = "Proceed"
 )
 
-// ResultPolicy applies only to query errors or missing data. Proceed requires
-// After consecutive occurrences of that result kind; it never permits a failed check.
+// ResultPolicy applies only to query errors or to missing data. It never applies
+// to a failed check. With Proceed, the gate permits progress after After
+// consecutive results of the same kind.
 type ResultPolicy struct {
 	Action ResultAction
 	After  int
@@ -78,9 +74,11 @@ func (c *Config) MatchesLabels(set labels.Set) bool {
 	return c.Selector.Matches(set)
 }
 
-// Parse decodes an API-server-admitted policy and constructs its runtime values.
-// The CRD schema and CEL own validation; this function applies defaults and
-// returns decoding/conversion errors so the observer never caches a partial config.
+// Parse decodes a policy that the API server admitted and builds its runtime values.
+// The CRD schema and its CEL rules validate policies. Parse applies defaults.
+// Parse also checks the values that the engine needs to operate safely. These
+// checks stop a policy from an old CRD or a stored object that bypassed new rules.
+// If Parse returns an error, it returns no configuration.
 func Parse(obj *unstructured.Unstructured) (*Config, error) {
 	if obj == nil {
 		return nil, errors.New("RolloutHealthCheck is required")
@@ -120,8 +118,8 @@ func Parse(obj *unstructured.Unstructured) (*Config, error) {
 	return cfg, nil
 }
 
-// Pointer fields distinguish omitted settings when applying runtime defaults.
-// All admission constraints live in the CRD, not in these wire-format types.
+// Pointer fields show which settings the policy omits, so Parse can apply defaults.
+// The CRD contains the admission rules. These wire-format types contain none.
 type resultPolicySpec struct {
 	Action ResultAction `json:"action"`
 	After  *int         `json:"after"`
@@ -140,18 +138,28 @@ type checkSpec struct {
 	OnNoData          *resultPolicySpec `json:"onNoData"`
 }
 
-func parseResultPolicy(s *resultPolicySpec) ResultPolicy {
+func parseResultPolicy(field string, s *resultPolicySpec) (ResultPolicy, error) {
 	if s == nil {
-		return ResultPolicy{Action: ActionPause}
+		return ResultPolicy{Action: ActionPause}, nil
 	}
 	policy := ResultPolicy{Action: s.Action}
-	if s.Action == ActionProceed {
+	switch s.Action {
+	case ActionPause:
+		if s.After != nil {
+			return ResultPolicy{}, fmt.Errorf("%s.after: set it only with action %s", field, ActionProceed)
+		}
+	case ActionProceed:
 		policy.After = 1
+		if s.After != nil {
+			policy.After = *s.After
+		}
+		if policy.After < 1 {
+			return ResultPolicy{}, fmt.Errorf("%s.after: must be 1 or more, got %d", field, policy.After)
+		}
+	default:
+		return ResultPolicy{}, fmt.Errorf("%s.action: must be %s or %s, got %q", field, ActionPause, ActionProceed, s.Action)
 	}
-	if s.After != nil {
-		policy.After = *s.After
-	}
-	return policy
+	return policy, nil
 }
 
 func (s checkSpec) parse(index int) (Check, error) {
@@ -164,11 +172,14 @@ func (s checkSpec) parse(index int) (Check, error) {
 		name   string
 		value  *string
 		target *time.Duration
+		// promQLRange is true when the engine writes the value into PromQL.
+		// PromQL has no unit smaller than a millisecond.
+		promQLRange bool
 	}{
-		{"currentRange", s.CurrentRange, &c.CurrentRange},
-		{"baselineRange", s.BaselineRange, &c.BaselineRange},
-		{"interval", s.Interval, &c.Interval},
-		{"timeout", s.Timeout, &c.Timeout},
+		{"currentRange", s.CurrentRange, &c.CurrentRange, true},
+		{"baselineRange", s.BaselineRange, &c.BaselineRange, true},
+		{"interval", s.Interval, &c.Interval, false},
+		{"timeout", s.Timeout, &c.Timeout, false},
 	} {
 		if field.value == nil {
 			continue
@@ -177,11 +188,26 @@ func (s checkSpec) parse(index int) (Check, error) {
 		if err != nil {
 			return Check{}, fmt.Errorf("checks[%d].%s: %w", index, field.name, err)
 		}
+		if duration <= 0 {
+			return Check{}, fmt.Errorf("checks[%d].%s: must be more than zero, got %s", index, field.name, duration)
+		}
+		if field.promQLRange && duration%time.Millisecond != 0 {
+			return Check{}, fmt.Errorf("checks[%d].%s: must be a whole number of milliseconds, got %s", index, field.name, duration)
+		}
 		*field.target = duration
 	}
 	if s.RequiredSuccesses != nil {
 		c.RequiredSuccesses = *s.RequiredSuccesses
 	}
-	c.OnError, c.OnNoData = parseResultPolicy(s.OnError), parseResultPolicy(s.OnNoData)
+	if c.RequiredSuccesses < 1 {
+		return Check{}, fmt.Errorf("checks[%d].requiredSuccesses: must be 1 or more, got %d", index, c.RequiredSuccesses)
+	}
+	var err error
+	if c.OnError, err = parseResultPolicy(fmt.Sprintf("checks[%d].onError", index), s.OnError); err != nil {
+		return Check{}, err
+	}
+	if c.OnNoData, err = parseResultPolicy(fmt.Sprintf("checks[%d].onNoData", index), s.OnNoData); err != nil {
+		return Check{}, err
+	}
 	return c, nil
 }

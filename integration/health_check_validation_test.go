@@ -25,9 +25,9 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 	crd := loadCustomResourceDefinitionFromDisk(t, "../operations/rollout-operator/crds/rollout-health-check.yaml")
 	_, err := cluster.ExtAPI().ApiextensionsV1().CustomResourceDefinitions().Create(ctx, crd, metav1.CreateOptions{})
 	require.NoError(t, err)
-	resource := cluster.DynK().Resource(schema.GroupVersionResource{Group: healthcheck.RolloutHealthChecksSpecGroup, Version: "v1", Resource: healthcheck.RolloutHealthChecksPlural}).Namespace("default")
+	resource := cluster.DynK().Resource(schema.GroupVersionResource{Group: healthcheck.RolloutHealthChecksSpecGroup, Version: healthcheck.RolloutHealthChecksVersion, Resource: healthcheck.RolloutHealthChecksPlural}).Namespace("default")
 	valid := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": healthcheck.RolloutHealthChecksSpecGroup + "/v1", "kind": healthcheck.RolloutHealthCheckKind,
+		"apiVersion": healthcheck.RolloutHealthChecksSpecGroup + "/" + healthcheck.RolloutHealthChecksVersion, "kind": healthcheck.RolloutHealthCheckKind,
 		"metadata": map[string]interface{}{"name": "health"},
 		"spec": map[string]interface{}{
 			"selector":      map[string]interface{}{"matchLabels": map[string]interface{}{"example.com/app": "test"}},
@@ -39,6 +39,9 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 	require.Eventually(t, func() bool { saved, err = resource.Create(ctx, valid, metav1.CreateOptions{}); return err == nil }, time.Minute, time.Second)
 	_, err = healthcheck.Parse(saved)
 	require.NoError(t, err)
+	savedCheck := saved.Object["spec"].(map[string]interface{})["checks"].([]interface{})[0].(map[string]interface{})
+	require.Equal(t, "5m", savedCheck["currentRange"], "the API server must apply the schema default")
+	require.Equal(t, "10m", savedCheck["baselineRange"], "the API server must apply the schema default")
 	checksOfSize := func(n int) []interface{} {
 		checks := make([]interface{}, n)
 		for i := range checks {
@@ -81,7 +84,10 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 		{"missing checks", "spec.checks", nil, false},
 		{"missing query", "query", nil, false},
 		{"missing name", "name", nil, false},
-		{"http URL", "spec.prometheusURL", " https://user:pass@[::1]:9090/path?q=x ", true},
+		{"IPv6 URL", "spec.prometheusURL", " https://[::1]:9090/path?q=x ", true},
+		{"at sign in path", "spec.prometheusURL", "http://prometheus:9090/a@b", true},
+		{"user and password in URL", "spec.prometheusURL", "https://user:pass@[::1]:9090/path", false},
+		{"user in URL", "spec.prometheusURL", "http://user@prometheus:9090", false},
 		{"bad scheme", "spec.prometheusURL", "file:///tmp/data", false},
 		{"missing host", "spec.prometheusURL", "http://:9090", false},
 		{"invalid URL", "spec.prometheusURL", "http://host/%zz", false},
@@ -110,6 +116,12 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 		{"duration overflow", "timeout", "999999999999999h", false},
 		{"fractional duration", "interval", "1.5s", true},
 		{"compound duration", "baselineRange", "1h2m3s", true},
+		{"millisecond range", "currentRange", "1500ms", true},
+		{"fractional range", "currentRange", "1.5m", false},
+		{"microsecond range", "baselineRange", "1µs", false},
+		{"zero millisecond range", "currentRange", "0ms", false},
+		{"range at limit", "currentRange", strings.Repeat("1s", 30) + "10ms", true},
+		{"range over limit", "currentRange", strings.Repeat("1s", 30) + "100ms", false},
 		{"microseconds", "timeout", "1µs", true},
 		{"zero successes", "requiredSuccesses", int64(0), false},
 		{"fractional successes", "requiredSuccesses", 1.5, false},
@@ -151,16 +163,16 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 			obj.SetName(saved.GetName())
 			obj.SetResourceVersion(saved.GetResourceVersion())
 			_, updateErr := resource.Update(ctx, obj, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
-			if tc.allowed {
-				_, err := healthcheck.Parse(created)
-				require.NoError(t, err, "admitted objects must construct usable runtime values")
-			}
 			for _, err := range []error{createErr, updateErr} {
 				if tc.allowed {
 					require.NoError(t, err)
 				} else {
 					require.True(t, apierrors.IsInvalid(err), "expected validation rejection, got %v", err)
 				}
+			}
+			if tc.allowed {
+				_, err := healthcheck.Parse(created)
+				require.NoError(t, err, "Parse must accept each object that the API server admits")
 			}
 		})
 	}

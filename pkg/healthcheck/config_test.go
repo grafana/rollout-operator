@@ -63,8 +63,8 @@ func mockHealthCheckUnstructured(spec map[string]interface{}) *unstructured.Unst
 	}}
 }
 
-// Admission owns policy constraints. The parser must still return no usable
-// configuration when decoding or runtime construction fails.
+// The CRD validates policies. Parse must still return no configuration when it
+// cannot decode a policy or cannot build its runtime values.
 func TestParseUnusableConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		name, field string
@@ -82,6 +82,43 @@ func TestParseUnusableConfiguration(t *testing.T) {
 			require.Nil(t, cfg)
 		})
 	}
+}
+
+// Parse rejects values that would make the engine unsafe, for example a policy
+// that an old CRD admitted.
+func TestParseUnsafeCheckValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		value       interface{}
+	}{
+		{"zero interval", "interval", "0s"},
+		{"negative timeout", "timeout", "-1s"},
+		{"zero current range", "currentRange", "0s"},
+		{"sub-millisecond range", "baselineRange", "1500us"},
+		{"zero successes", "requiredSuccesses", int64(0)},
+		{"unknown action", "onError", map[string]interface{}{"action": "Warn"}},
+		{"after with pause", "onNoData", map[string]interface{}{"action": "Pause", "after": int64(2)}},
+		{"zero after", "onError", map[string]interface{}{"action": "Proceed", "after": int64(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := validHealthCheck()
+			obj.Object["spec"].(map[string]interface{})["checks"].([]interface{})[0].(map[string]interface{})[tc.field] = tc.value
+			cfg, err := Parse(obj)
+			require.ErrorContains(t, err, "checks[0]."+tc.field)
+			require.Nil(t, cfg)
+		})
+	}
+}
+
+func TestParseAcceptsSubSecondInterval(t *testing.T) {
+	obj := validHealthCheck()
+	check := obj.Object["spec"].(map[string]interface{})["checks"].([]interface{})[0].(map[string]interface{})
+	check["interval"], check["timeout"], check["currentRange"] = "1.5s", "1µs", "1500ms"
+	cfg, err := Parse(obj)
+	require.NoError(t, err)
+	require.Equal(t, 1500*time.Millisecond, cfg.Checks[0].Interval)
+	require.Equal(t, time.Microsecond, cfg.Checks[0].Timeout)
+	require.Equal(t, 1500*time.Millisecond, cfg.Checks[0].CurrentRange)
 }
 
 func TestDocumentedExample(t *testing.T) {
