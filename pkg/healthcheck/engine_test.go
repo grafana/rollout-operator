@@ -121,7 +121,7 @@ func TestGateAllDisabledDoesNotCreateClient(t *testing.T) {
 	g, _, _, req := engineFixture(t, c)
 	g.evaluator.factory = func(string) (Querier, error) { t.Fatal("disabled checks must not create a client"); return nil, nil }
 	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
-	require.Empty(t, g.progress)
+	require.Empty(t, progressForTest(g, req))
 }
 func TestGateNoDataAndClientFailuresFollowPolicies(t *testing.T) {
 	for _, clientError := range []bool{false, true} {
@@ -174,7 +174,7 @@ func TestGateGroupMetricsAndEvents(t *testing.T) {
 	require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues("ingester")))
 	g.Forget(req)
 	require.Equal(t, 0.0, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues("ingester")))
-	require.Empty(t, g.progress)
+	require.Empty(t, progressForTest(g, req))
 }
 func TestScalarContract(t *testing.T) {
 	for _, value := range []model.Value{scalar(math.NaN()), model.Vector{}} {
@@ -368,7 +368,7 @@ func TestForgetSerializesWithEvaluation(t *testing.T) {
 	close(q.release)
 	require.True(t, (<-evaluated).ShouldPause)
 	<-forgotten
-	require.Empty(t, g.progress)
+	require.Empty(t, progressForTest(g, req))
 	// A fresh call must start again at one success rather than inheriting state.
 	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
 }
@@ -420,7 +420,7 @@ func TestGateDiscardsResultsWhenPolicyChangesDuringQuery(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("evaluation did not finish")
 			}
-			require.Empty(t, g.progress, "obsolete results must not count as successes or failures")
+			require.Empty(t, progressForTest(g, req), "obsolete results must not count as successes or failures")
 		})
 	}
 }
@@ -428,11 +428,10 @@ func TestGateDiscardsResultsWhenPolicyChangesDuringQuery(t *testing.T) {
 func TestGateCancellationPreservesPolicyCounters(t *testing.T) {
 	c := testCheck()
 	c.RequiredSuccesses = 2
-	g, q, cfg, req := engineFixture(t, c)
+	g, q, _, req := engineFixture(t, c)
 	q.sequence = sequence(1, 1, 1)
 	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
-	key := progressKey(requestStateKey(req), cfg.Name, c.Name)
-	before := *g.progress[key]
+	before := progressForTest(g, req)[c.Name]
 	req.Now = req.Now.Add(c.Interval)
 	blocked := &blockingEvaluation{started: make(chan struct{}), release: make(chan struct{})}
 	g.evaluator.factory = func(string) (Querier, error) { return blocked, nil }
@@ -449,13 +448,13 @@ func TestGateCancellationPreservesPolicyCounters(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("canceled evaluation did not finish")
 	}
-	require.Equal(t, before, *g.progress[key], "cancellation must preserve prior success and retry state")
+	require.Equal(t, before, progressForTest(g, req)[c.Name], "cancellation must preserve prior success and retry state")
 }
 
 func TestGateCancellationWhileWaitingForLockSkipsQueries(t *testing.T) {
 	g, q, _, req := engineFixture(t, testCheck())
 	key := requestStateKey(req)
-	unlock := g.lockEvaluation(key)
+	_, unlock := g.acquireState(key)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan Decision, 1)
@@ -463,7 +462,7 @@ func TestGateCancellationWhileWaitingForLockSkipsQueries(t *testing.T) {
 	require.Eventually(t, func() bool {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		return g.evaluationLocks[key].users == 2
+		return g.states[key].users == 2
 	}, time.Second, time.Millisecond)
 	cancel()
 	unlock()
@@ -475,7 +474,7 @@ func TestGateCancellationWhileWaitingForLockSkipsQueries(t *testing.T) {
 		t.Fatal("canceled waiter did not finish")
 	}
 	require.Empty(t, q.calls)
-	require.Empty(t, g.progress)
+	require.Empty(t, progressForTest(g, req))
 }
 
 func TestExplicitBindingPausesAndRecoversWithoutStaleApproval(t *testing.T) {
@@ -530,8 +529,8 @@ func TestExplicitBindingPausesAndRecoversWithoutStaleApproval(t *testing.T) {
 				require.NotEmpty(t, decision.Reason)
 			}
 			require.Len(t, q.calls, 6, "broken bindings must not query or reuse approval")
-			require.Empty(t, g.progress)
-			require.Empty(t, g.policies)
+			require.Empty(t, progressForTest(g, req))
+			require.Empty(t, g.states[requestStateKey(req)].policy)
 			require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues(req.RolloutGroup)))
 			require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Misconfigured.WithLabelValues(req.RolloutGroup)))
 			require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.MisconfiguredTotal.WithLabelValues(req.RolloutGroup)))
@@ -568,7 +567,7 @@ func TestMissingBindingRecoveryAndExplicitOptOut(t *testing.T) {
 	require.False(t, g.Evaluate(context.Background(), req).ShouldPause, "explicit opt-out remains supported")
 	require.Zero(t, testutil.ToFloat64(g.metrics.Misconfigured.WithLabelValues(req.RolloutGroup)))
 	require.Zero(t, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues(req.RolloutGroup)))
-	require.Empty(t, g.progress)
+	require.Empty(t, progressForTest(g, req))
 }
 
 func TestObserverUnavailabilityDiscardsCachedApproval(t *testing.T) {
@@ -585,7 +584,7 @@ func TestObserverUnavailabilityDiscardsCachedApproval(t *testing.T) {
 	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
 	observer.ready.Store(false)
 	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
-	require.Empty(t, g.progress)
+	require.Empty(t, progressForTest(g, req))
 	observer.ready.Store(true)
 	decision := g.Evaluate(context.Background(), req)
 	require.True(t, decision.ShouldPause)
@@ -667,4 +666,61 @@ func TestProceedExceptionCannotOverrideAnotherUnhealthyCheck(t *testing.T) {
 	decision := g.Evaluate(context.Background(), req)
 	require.True(t, decision.ShouldPause)
 	require.Contains(t, decision.Reason, "required-signal")
+}
+
+// Snapshot progress under the same identity lock used by evaluations and Forget.
+func progressForTest(g *Gate, req Request) map[string]checkProgress {
+	state, release := g.acquireState(requestStateKey(req))
+	defer release()
+	progress := map[string]checkProgress{}
+	for name, check := range state.checks {
+		progress[name] = *check
+	}
+	return progress
+}
+
+func TestOneStateRecordOwnsProgressAndCleanup(t *testing.T) {
+	a, b := testCheck(), testCheck()
+	a.Name, b.Name = "first", "second"
+	a.RequiredSuccesses, b.RequiredSuccesses = 2, 2
+	g, q, _, req := engineFixture(t, a, b)
+	g.metrics = NewMetrics(prometheus.NewRegistry())
+	q.sequence = sequence(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+	other := req
+	other.WorkloadUID, other.TargetName = "other", "other"
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	state, release := g.acquireState(requestStateKey(req))
+	require.NotEmpty(t, state.policy)
+	require.Len(t, state.checks, 2)
+	release()
+	require.Len(t, g.states, 1, "policy, checks and reporting share one identity record")
+	require.True(t, g.Evaluate(context.Background(), other).ShouldPause)
+	g.Forget(req)
+	require.Len(t, g.states, 1)
+	require.Len(t, progressForTest(g, other), 2)
+	require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues(req.RolloutGroup)))
+	g.Forget(other)
+	require.Empty(t, g.states, "Forget must remove progress, fingerprint, status and lock together")
+	require.Zero(t, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues(req.RolloutGroup)))
+	req.TargetAnnotations = nil
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Empty(t, g.states, "unbound workloads must not retain empty records")
+}
+
+func TestMisconfiguredRecordsShareGroupGaugeUntilBothAreForgotten(t *testing.T) {
+	g, _, _, first := engineFixture(t, testCheck())
+	g.provider = staticProvider{}
+	g.metrics = NewMetrics(prometheus.NewRegistry())
+	second := first
+	second.WorkloadUID, second.TargetName = "other", "other"
+	for _, req := range []Request{first, second, first, second} {
+		require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	}
+	require.Equal(t, 2.0, testutil.ToFloat64(g.metrics.MisconfiguredTotal.WithLabelValues(first.RolloutGroup)))
+	g.Forget(first)
+	require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Misconfigured.WithLabelValues(first.RolloutGroup)))
+	require.Equal(t, 1.0, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues(first.RolloutGroup)))
+	g.Forget(second)
+	require.Zero(t, testutil.ToFloat64(g.metrics.Misconfigured.WithLabelValues(first.RolloutGroup)))
+	require.Empty(t, g.states)
 }

@@ -357,7 +357,7 @@ func requestForStatefulSet(sts *appsv1.StatefulSet) Request {
 // A change of result kind starts a fresh streak; neither errors nor missing data
 // count toward successful measurements or toward each other's exception threshold.
 func TestPolicyResultStreaks(t *testing.T) {
-	g := NewGate(nil, nil, nil, nil, log.NewNopLogger())
+	state := &rolloutState{}
 	check := Check{Name: "check", OnError: ResultPolicy{After: 2, Action: ActionProceed}, OnNoData: ResultPolicy{After: 2, Action: ActionProceed}, RequiredSuccesses: 2}
 	for i, tc := range []struct {
 		result  EvaluationResult
@@ -371,7 +371,7 @@ func TestPolicyResultStreaks(t *testing.T) {
 		{ResultFail, OutcomePause}, {ResultFail, OutcomePause},
 		{ResultSkipped, OutcomeSkipped}, {ResultFail, OutcomePause},
 	} {
-		outcome, _ := g.applyCheckPolicy("workload", "policy", check, CheckEvaluation{Result: tc.result}, time.Unix(int64(i), 0))
+		outcome, _ := state.applyCheckPolicy(check, CheckEvaluation{Result: tc.result}, time.Unix(int64(i), 0))
 		require.Equal(t, tc.outcome, outcome, "evaluation %d", i)
 	}
 }

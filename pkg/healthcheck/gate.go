@@ -39,12 +39,23 @@ type checkProgress struct {
 	lastResult  EvaluationResult
 }
 
-// rolloutLock counts both the holder and waiters so a lock is not removed while
-// another caller is about to use it. users is protected by Gate.mu.
-type rolloutLock struct {
-	mutex sync.Mutex
-	users int
+// rolloutState owns everything retained for one workload/revision/step identity.
+// Its mutex serializes evaluations and Forget without blocking other identities.
+type rolloutState struct {
+	mutex  sync.Mutex
+	policy string
+	checks map[string]*checkProgress
+
+	// Gate.mu protects registration and reporting fields, allowing group gauges
+	// to aggregate status without acquiring another rollout's evaluation mutex.
+	users         int // Includes the current holder and queued callers.
+	group         string
+	blocked       bool
+	misconfigured bool
 }
+
+// Caller holds the state mutex. Reporting remains until the decision is updated.
+func (s *rolloutState) reset() { s.policy = ""; s.checks = nil }
 
 // Gate decides whether progression to the next rollout step should pause for health checks.
 type Gate struct {
@@ -54,48 +65,39 @@ type Gate struct {
 	recorder  record.EventRecorder
 	logger    log.Logger
 
-	mu              sync.Mutex
-	evaluationLocks map[string]*rolloutLock
-	policies        map[string]string
-	blocked         map[string]string
-	misconfigured   map[string]string
-	// progress tracks consecutive pass/fail / retry state per rolloutGroup/config/check.
-	progress map[string]*checkProgress
+	mu     sync.Mutex
+	states map[string]*rolloutState
 }
 
 // NewGate creates a health-check gate.
 func NewGate(provider ConfigProvider, evaluator *Evaluator, metrics *Metrics, recorder record.EventRecorder, logger log.Logger) *Gate {
 	return &Gate{
-		evaluationLocks: map[string]*rolloutLock{},
-		provider:        provider,
-		evaluator:       evaluator,
-		metrics:         metrics,
-		recorder:        recorder,
-		logger:          logger,
-		progress:        map[string]*checkProgress{},
-		policies:        map[string]string{},
-		blocked:         map[string]string{},
-		misconfigured:   map[string]string{},
+		states:    map[string]*rolloutState{},
+		provider:  provider,
+		evaluator: evaluator,
+		metrics:   metrics,
+		recorder:  recorder,
+		logger:    logger,
 	}
 }
 
 // Caller holds the rollout lock.
-func (g *Gate) inspectBinding(req Request) (*Config, Decision) {
+func (g *Gate) inspectBinding(req Request, state *rolloutState) (*Config, Decision) {
 	name := strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey])
 	if name == "" {
-		g.clearGroupProgress(requestStateKey(req))
-		return nil, g.finalize(req, Decision{}, false)
+		state.reset()
+		return nil, g.finalize(req, state, Decision{}, false)
 	}
 	if provider, ok := g.provider.(interface{ Ready() bool }); ok && !provider.Ready() {
-		g.clearGroupProgress(requestStateKey(req))
-		return nil, g.finalize(req, Decision{ShouldPause: true, Reason: "health-check observer is not ready", RequeueAfter: time.Second}, true)
+		state.reset()
+		return nil, g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check observer is not ready", RequeueAfter: time.Second}, true)
 	}
 	cfg, problem := g.boundPolicy(req, name)
 	if problem != "" {
-		return nil, g.pauseMisconfigured(req, problem)
+		return nil, g.pauseMisconfigured(req, state, problem)
 	}
 	if req.Namespace == "" || req.TargetKind == "" || req.TargetName == "" || req.WorkloadUID == "" || req.RolloutRevision == "" || req.RolloutStep == "" {
-		return nil, g.finalize(req, Decision{ShouldPause: true, Reason: "namespace, kind, name, workload UID, rollout revision, and rollout step are required", RequeueAfter: time.Second}, true)
+		return nil, g.finalize(req, state, Decision{ShouldPause: true, Reason: "namespace, kind, name, workload UID, rollout revision, and rollout step are required", RequeueAfter: time.Second}, true)
 	}
 	return cfg, Decision{}
 }
@@ -105,24 +107,19 @@ func (g *Gate) inspectBinding(req Request) (*Config, Decision) {
 // pause and emit misconfiguration signals.
 func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	stateKey := requestStateKey(req)
-	unlock := g.lockEvaluation(stateKey)
+	state, unlock := g.acquireState(stateKey)
 	defer unlock()
 	if ctx.Err() != nil {
-		return g.interrupted(req)
+		return g.interrupted(req, state)
 	}
-	cfg, decision := g.inspectBinding(req)
+	cfg, decision := g.inspectBinding(req, state)
 	if cfg == nil || decision.ShouldPause {
 		return decision
 	}
 	fingerprint := policyFingerprint(cfg)
-	g.mu.Lock()
-	oldPolicy := g.policies[stateKey]
-	g.mu.Unlock()
-	if oldPolicy != fingerprint {
-		g.clearGroupProgress(stateKey)
-		g.mu.Lock()
-		g.policies[stateKey] = fingerprint
-		g.mu.Unlock()
+	if state.policy != fingerprint {
+		state.reset()
+		state.policy = fingerprint
 	}
 	now := req.Now
 	if now.IsZero() {
@@ -130,27 +127,25 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	}
 
 	// Skip Prometheus queries while every check is still inside its retry/reevaluation window.
-	if cached, ok := g.cachedDecision(stateKey, cfg, now); ok && g.nextEvaluationDelay(stateKey, cfg, now) > 0 {
-		return g.finalize(req, cached, false)
+	if cached, ok := state.cachedDecision(cfg, now); ok && cached.RequeueAfter > 0 {
+		return g.finalize(req, state, cached, false)
 	}
 
 	// Evaluate only checks whose individual deadline has arrived.
 	dueConfig := *cfg
 	dueConfig.Checks = nil
-	g.mu.Lock()
 	for _, check := range cfg.Checks {
 		if check.Disabled {
-			delete(g.progress, progressKey(stateKey, cfg.Name, check.Name))
+			delete(state.checks, check.Name)
 			continue
 		}
-		p := g.progress[progressKey(stateKey, cfg.Name, check.Name)]
+		p := state.checks[check.Name]
 		if p == nil || !now.Before(p.lastEvalAt.Add(check.Interval)) {
 			dueConfig.Checks = append(dueConfig.Checks, check)
 		}
 	}
-	g.mu.Unlock()
 	if len(dueConfig.Checks) == 0 {
-		return g.finalize(req, Decision{}, false)
+		return g.finalize(req, state, Decision{}, false)
 	}
 	resp := g.evaluator.Evaluate(ctx, EvaluateRequest{
 		Config:        &dueConfig,
@@ -165,19 +160,19 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	// Queries can outlive the policy snapshot or the caller. Never apply those
 	// results to consecutive-success or retry counters.
 	if ctx.Err() != nil {
-		return g.interrupted(req)
+		return g.interrupted(req, state)
 	}
 	if provider, ok := g.provider.(interface{ Ready() bool }); ok && !provider.Ready() {
-		g.clearGroupProgress(stateKey)
-		return g.finalize(req, Decision{ShouldPause: true, Reason: "health-check observer became unavailable during evaluation", RequeueAfter: time.Second}, false)
+		state.reset()
+		return g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check observer became unavailable during evaluation", RequeueAfter: time.Second}, false)
 	}
 	current, problem := g.boundPolicy(req, cfg.Name)
 	if problem != "" {
-		return g.pauseMisconfigured(req, problem+" during evaluation")
+		return g.pauseMisconfigured(req, state, problem+" during evaluation")
 	}
 	if policyFingerprint(current) != fingerprint {
-		g.clearGroupProgress(stateKey)
-		return g.finalize(req, Decision{ShouldPause: true, Reason: "health-check policy changed during evaluation", RequeueAfter: time.Second}, false)
+		state.reset()
+		return g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check policy changed during evaluation", RequeueAfter: time.Second}, false)
 	}
 
 	if resp.ClientError != "" {
@@ -190,12 +185,12 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	if req.Now.IsZero() {
 		policyNow = time.Now()
 	}
-	g.applyPolicies(stateKey, req.RolloutGroup, cfg, resp, policyNow)
-	decision, complete := g.cachedDecision(stateKey, cfg, policyNow)
+	g.applyPolicies(state, req.RolloutGroup, cfg, resp, policyNow)
+	decision, complete := state.cachedDecision(cfg, policyNow)
 	if !complete {
 		decision = Decision{ShouldPause: true, Reason: "health-check evaluation state is incomplete", RequeueAfter: time.Second}
 	}
-	return g.finalize(req, decision, true)
+	return g.finalize(req, state, decision, true)
 }
 
 // boundPolicy validates the explicit binding both before and after queries.
@@ -216,9 +211,9 @@ func (g *Gate) boundPolicy(req Request, name string) (*Config, string) {
 	return cfg, ""
 }
 
-func (g *Gate) pauseMisconfigured(req Request, problem string) Decision {
-	g.clearGroupProgress(requestStateKey(req))
-	g.reportMisconfigured(req, problem)
+func (g *Gate) pauseMisconfigured(req Request, state *rolloutState, problem string) Decision {
+	state.reset()
+	g.reportMisconfigured(req, state, problem)
 	return Decision{ShouldPause: true, Reason: problem, RequeueAfter: time.Second}
 }
 
@@ -227,63 +222,36 @@ func policyFingerprint(cfg *Config) string {
 	return fmt.Sprintf("%x/%s", sha256.Sum256(data), cfg.Selector.String())
 }
 
-func (g *Gate) interrupted(req Request) Decision {
-	return g.finalize(req, Decision{ShouldPause: true, Reason: "health-check evaluation interrupted", RequeueAfter: time.Second}, false)
+func (g *Gate) interrupted(req Request, state *rolloutState) Decision {
+	return g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check evaluation interrupted", RequeueAfter: time.Second}, false)
 }
 
-func (g *Gate) finalize(req Request, decision Decision, emitEvent bool) Decision {
+func (g *Gate) finalize(req Request, state *rolloutState, decision Decision, emitEvent bool) Decision {
+	g.setStatus(state, req.RolloutGroup, decision.ShouldPause, false)
 	if !emitEvent {
-		g.clearMisconfigured(requestStateKey(req), req.RolloutGroup)
-		g.setBlocked(requestStateKey(req), req.RolloutGroup, decision.ShouldPause)
 		return decision
 	}
-
-	action := "proceed"
+	action, event := "proceed", ""
+	logFn := level.Info
 	if decision.ShouldPause {
-		action = "pause"
-		level.Warn(g.logger).Log(
-			"msg", "health check evaluation completed",
-			"rollout_group", req.RolloutGroup,
-			"policy", strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey]),
-			"workload_kind", req.TargetKind,
-			"workload", req.TargetName,
-			"action", action,
-			"requeue_after", decision.RequeueAfter,
-			"detail", decision.Reason,
-		)
-		g.event(req.EventTarget, corev1.EventTypeWarning, eventBlocked, decision.Reason)
-		g.clearMisconfigured(requestStateKey(req), req.RolloutGroup)
-		g.setBlocked(requestStateKey(req), req.RolloutGroup, true)
-		return decision
+		action, event, logFn = "pause", eventBlocked, level.Warn
+	} else if decision.Reason != "" {
+		event, logFn = eventWarn, level.Warn
 	}
-	if decision.Reason != "" {
-		action = "proceed"
-		level.Warn(g.logger).Log(
-			"msg", "health check evaluation completed",
-			"rollout_group", req.RolloutGroup,
-			"policy", strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey]),
-			"workload_kind", req.TargetKind,
-			"workload", req.TargetName,
-			"action", action,
-			"detail", decision.Reason,
-		)
-		g.event(req.EventTarget, corev1.EventTypeWarning, eventWarn, decision.Reason)
-	} else {
-		level.Info(g.logger).Log(
-			"msg", "health check evaluation completed",
-			"rollout_group", req.RolloutGroup,
-			"policy", strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey]),
-			"workload_kind", req.TargetKind,
-			"workload", req.TargetName,
-			"action", action,
-		)
+	logFn(g.logger).Log(
+		"msg", "health check evaluation completed",
+		"rollout_group", req.RolloutGroup,
+		"policy", strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey]),
+		"workload_kind", req.TargetKind, "workload", req.TargetName,
+		"action", action, "requeue_after", decision.RequeueAfter, "detail", decision.Reason,
+	)
+	if event != "" {
+		g.event(req.EventTarget, corev1.EventTypeWarning, event, decision.Reason)
 	}
-	g.clearMisconfigured(requestStateKey(req), req.RolloutGroup)
-	g.setBlocked(requestStateKey(req), req.RolloutGroup, false)
 	return decision
 }
 
-func (g *Gate) applyPolicies(stateKey, rolloutGroup string, cfg *Config, resp EvaluateResponse, now time.Time) {
+func (g *Gate) applyPolicies(state *rolloutState, rolloutGroup string, cfg *Config, resp EvaluateResponse, now time.Time) {
 	checks := map[string]Check{}
 	for _, c := range cfg.Checks {
 		checks[c.Name] = c
@@ -293,19 +261,16 @@ func (g *Gate) applyPolicies(stateKey, rolloutGroup string, cfg *Config, resp Ev
 		if !ok {
 			continue
 		}
-		outcome, _ := g.applyCheckPolicy(stateKey, cfg.Name, check, ev, now)
-		g.logPolicyOutcome(stateKey, rolloutGroup, cfg.Name, check, ev, outcome)
+		outcome, _ := state.applyCheckPolicy(check, ev, now)
+		g.logPolicyOutcome(state, rolloutGroup, cfg.Name, check, ev, outcome)
 	}
 }
 
 // Every result kind uses the same consecutive-result counter. Switching between
 // success, failure, error and no-data resets it, preserving retry policy semantics.
-func (g *Gate) applyCheckPolicy(rolloutGroup, configName string, check Check, ev CheckEvaluation, now time.Time) (CheckOutcome, string) {
-	key := progressKey(rolloutGroup, configName, check.Name)
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func (s *rolloutState) applyCheckPolicy(check Check, ev CheckEvaluation, now time.Time) (CheckOutcome, string) {
 	if ev.Result == ResultSkipped {
-		delete(g.progress, key)
+		delete(s.checks, check.Name)
 		return OutcomeSkipped, ""
 	}
 	switch ev.Result {
@@ -313,10 +278,13 @@ func (g *Gate) applyCheckPolicy(rolloutGroup, configName string, check Check, ev
 	default:
 		return OutcomePause, ev.Message
 	}
-	p := g.progress[key]
+	p := s.checks[check.Name]
 	if p == nil {
 		p = &checkProgress{}
-		g.progress[key] = p
+		if s.checks == nil {
+			s.checks = map[string]*checkProgress{}
+		}
+		s.checks[check.Name] = p
 	}
 	if p.lastResult != ev.Result {
 		p.consecutive = 0
@@ -354,9 +322,7 @@ func (g *Gate) applyCheckPolicy(rolloutGroup, configName string, check Check, ev
 	return p.lastOutcome, p.lastMessage
 }
 
-func (g *Gate) cachedDecision(rolloutGroup string, cfg *Config, now time.Time) (Decision, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func (s *rolloutState) cachedDecision(cfg *Config, now time.Time) (Decision, bool) {
 
 	var (
 		sawAny      bool
@@ -368,7 +334,7 @@ func (g *Gate) cachedDecision(rolloutGroup string, cfg *Config, now time.Time) (
 		if check.Disabled {
 			continue
 		}
-		prog := g.progress[progressKey(rolloutGroup, cfg.Name, check.Name)]
+		prog := s.checks[check.Name]
 		if prog == nil || prog.lastEvalAt.IsZero() {
 			return Decision{}, false
 		}
@@ -393,28 +359,22 @@ func (g *Gate) cachedDecision(rolloutGroup string, cfg *Config, now time.Time) (
 		return Decision{
 			ShouldPause:  true,
 			Reason:       pauseReason,
-			RequeueAfter: g.nextEvaluationDelayLocked(rolloutGroup, cfg, now),
+			RequeueAfter: s.nextEvaluationDelay(cfg, now),
 		}, true
 	}
 	if warnReason != "" {
-		return Decision{Reason: warnReason, RequeueAfter: g.nextEvaluationDelayLocked(rolloutGroup, cfg, now)}, true
+		return Decision{Reason: warnReason, RequeueAfter: s.nextEvaluationDelay(cfg, now)}, true
 	}
-	return Decision{RequeueAfter: g.nextEvaluationDelayLocked(rolloutGroup, cfg, now)}, true
+	return Decision{RequeueAfter: s.nextEvaluationDelay(cfg, now)}, true
 }
 
-func (g *Gate) nextEvaluationDelay(rolloutGroup string, cfg *Config, now time.Time) time.Duration {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.nextEvaluationDelayLocked(rolloutGroup, cfg, now)
-}
-
-func (g *Gate) nextEvaluationDelayLocked(rolloutGroup string, cfg *Config, now time.Time) time.Duration {
+func (s *rolloutState) nextEvaluationDelay(cfg *Config, now time.Time) time.Duration {
 	var earliest time.Time
 	for _, check := range cfg.Checks {
 		if check.Disabled {
 			continue
 		}
-		prog := g.progress[progressKey(rolloutGroup, cfg.Name, check.Name)]
+		prog := s.checks[check.Name]
 		if prog == nil || prog.lastEvalAt.IsZero() {
 			continue
 		}
@@ -429,15 +389,12 @@ func (g *Gate) nextEvaluationDelayLocked(rolloutGroup string, cfg *Config, now t
 	return earliest.Sub(now)
 }
 
-func (g *Gate) logPolicyOutcome(stateKey, rolloutGroup, policy string, check Check, ev CheckEvaluation, outcome CheckOutcome) {
-	key := progressKey(stateKey, policy, check.Name)
-	g.mu.Lock()
-	prog := g.progress[key]
+func (g *Gate) logPolicyOutcome(state *rolloutState, rolloutGroup, policy string, check Check, ev CheckEvaluation, outcome CheckOutcome) {
+	prog := state.checks[check.Name]
 	var snapshot checkProgress
 	if prog != nil {
 		snapshot = *prog
 	}
-	g.mu.Unlock()
 
 	logFn := level.Info
 	if outcome == OutcomeSkipped {
@@ -465,110 +422,77 @@ func (g *Gate) logPolicyOutcome(stateKey, rolloutGroup, policy string, check Che
 	logFn(g.logger).Log(keyvals...)
 }
 
-func (g *Gate) clearGroupProgress(rolloutGroup string) {
-	prefix := rolloutGroup + "/"
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	delete(g.policies, rolloutGroup)
-	for k := range g.progress {
-		if strings.HasPrefix(k, prefix) {
-			delete(g.progress, k)
-		}
-	}
-}
-
-func progressKey(rolloutGroup, configName, checkName string) string {
-	return rolloutGroup + "/" + configName + "/" + checkName
-}
-
-func (g *Gate) reportMisconfigured(req Request, msg string) {
+func (g *Gate) reportMisconfigured(req Request, state *rolloutState, msg string) {
 	level.Error(g.logger).Log("msg", "rollout health check misconfigured", "rollout_group", req.RolloutGroup, "workload_kind", req.TargetKind, "workload", req.TargetName, "detail", msg)
-	g.mu.Lock()
-	_, already := g.misconfigured[requestStateKey(req)]
-	g.misconfigured[requestStateKey(req)] = req.RolloutGroup
-	g.mu.Unlock()
-	if !already {
+	if g.setStatus(state, req.RolloutGroup, true, true) {
 		g.event(req.EventTarget, corev1.EventTypeWarning, eventMisconfigured, msg)
 		if g.metrics != nil {
 			g.metrics.MisconfiguredTotal.WithLabelValues(req.RolloutGroup).Inc()
 		}
 	}
-	g.mu.Lock()
-	g.misconfigured[requestStateKey(req)] = req.RolloutGroup
-	if g.metrics != nil {
-		g.metrics.Misconfigured.WithLabelValues(req.RolloutGroup).Set(1)
-	}
-	g.mu.Unlock()
-	g.setBlocked(requestStateKey(req), req.RolloutGroup, true)
 }
 
-func (g *Gate) clearMisconfigured(stateKey, rolloutGroup string) {
+// Caller holds state.mutex. Return whether this starts a misconfiguration episode.
+func (g *Gate) setStatus(state *rolloutState, group string, blocked, misconfigured bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.misconfigured, stateKey)
-	value := 0.0
-	for _, group := range g.misconfigured {
-		if group == rolloutGroup {
-			value = 1
-			break
+	first := misconfigured && !state.misconfigured
+	oldGroup := state.group
+	state.group, state.blocked, state.misconfigured = group, blocked, misconfigured
+	g.updateGroupMetrics(group)
+	if oldGroup != group && oldGroup != "" {
+		g.updateGroupMetrics(oldGroup)
+	}
+	return first
+}
+
+// Caller holds Gate.mu; only reporting fields are read from other records.
+func (g *Gate) updateGroupMetrics(group string) {
+	if g.metrics == nil {
+		return
+	}
+	blocked, misconfigured := 0.0, 0.0
+	for _, state := range g.states {
+		if state.group == group {
+			if state.blocked {
+				blocked = 1
+			}
+			if state.misconfigured {
+				misconfigured = 1
+			}
 		}
 	}
-	if g.metrics != nil {
-		g.metrics.Misconfigured.WithLabelValues(rolloutGroup).Set(value)
-	}
+	g.metrics.Blocked.WithLabelValues(group).Set(blocked)
+	g.metrics.Misconfigured.WithLabelValues(group).Set(misconfigured)
 }
 
 func requestStateKey(req Request) string {
 	return fmt.Sprintf("%q/%q/%q/%q/%q/%q", req.Namespace, req.TargetKind, req.TargetName, req.WorkloadUID, req.RolloutRevision, req.RolloutStep)
 }
 
-// lockEvaluation serializes work for one exact rollout identity. Different
-// identities never share an evaluation lock. The returned function releases it.
-func (g *Gate) lockEvaluation(key string) func() {
+// acquireState registers holders and waiters before waiting on the identity's
+// mutex. Forget resets the record under that same mutex. Empty records disappear
+// only after the last registered caller leaves, so queued callers cannot split
+// into two independently locked records for the same identity.
+func (g *Gate) acquireState(key string) (*rolloutState, func()) {
 	g.mu.Lock()
-	lock := g.evaluationLocks[key]
-	if lock == nil {
-		lock = &rolloutLock{}
-		g.evaluationLocks[key] = lock
+	state := g.states[key]
+	if state == nil {
+		state = &rolloutState{}
+		g.states[key] = state
 	}
-	lock.users++
+	state.users++
 	g.mu.Unlock()
-
-	lock.mutex.Lock()
-	return func() {
-		lock.mutex.Unlock()
+	state.mutex.Lock()
+	return state, func() {
 		g.mu.Lock()
-		defer g.mu.Unlock()
-		lock.users--
-		if lock.users == 0 {
-			delete(g.evaluationLocks, key)
+		state.users--
+		if state.users == 0 && state.policy == "" && len(state.checks) == 0 && !state.blocked && !state.misconfigured {
+			delete(g.states, key)
 		}
+		g.mu.Unlock()
+		state.mutex.Unlock()
 	}
-}
-
-func (g *Gate) setBlocked(stateKey, rolloutGroup string, blocked bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if blocked {
-		g.blocked[stateKey] = rolloutGroup
-	} else {
-		delete(g.blocked, stateKey)
-	}
-	blocked = false
-	for _, group := range g.blocked {
-		if group == rolloutGroup {
-			blocked = true
-			break
-		}
-	}
-	if g.metrics == nil {
-		return
-	}
-	val := 0.0
-	if blocked {
-		val = 1
-	}
-	g.metrics.Blocked.WithLabelValues(rolloutGroup).Set(val)
 }
 
 func (g *Gate) event(target runtime.Object, eventType, reason, message string) {
@@ -592,10 +516,8 @@ func targetPodsFromCore(pods []*corev1.Pod) TargetPods {
 // Forget releases cached progress when a rollout completes or its workload is deleted.
 // It serializes with Evaluate for the same explicit workload/revision/step identity.
 func (g *Gate) Forget(req Request) {
-	key := requestStateKey(req)
-	unlock := g.lockEvaluation(key)
-	defer unlock()
-	g.clearGroupProgress(key)
-	g.clearMisconfigured(key, req.RolloutGroup)
-	g.setBlocked(key, req.RolloutGroup, false)
+	state, release := g.acquireState(requestStateKey(req))
+	defer release()
+	state.reset()
+	g.setStatus(state, req.RolloutGroup, false, false)
 }
