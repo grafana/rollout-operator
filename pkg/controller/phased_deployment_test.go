@@ -67,6 +67,12 @@ func (f *deploymentFixture) deployment(name string) *appsv1.Deployment {
 	return d
 }
 
+func (f *deploymentFixture) reconcileZone(ctx context.Context, name string) *appsv1.Deployment {
+	f.t.Helper()
+	require.NoError(f.t, f.reconcileDeployment(ctx, name))
+	return f.deployment(name)
+}
+
 func (f *deploymentFixture) updateDeployment(d *appsv1.Deployment) {
 	f.t.Helper()
 	_, err := f.client.AppsV1().Deployments("test").Update(context.Background(), d, metav1.UpdateOptions{})
@@ -95,19 +101,16 @@ func TestPhasedDeploymentOrderedRelease(t *testing.T) {
 	require.True(t, got.Spec.Paused)
 	a.Status.ReadyReplicas = 1
 	f.updateStatus(a)
-	require.NoError(t, f.reconcileDeployment(ctx, "b"))
-	got = f.deployment("b")
+	got = f.reconcileZone(ctx, "b")
 	require.False(t, got.Spec.Paused)
 	// Fake clients don't increment generation for spec changes; model the API's behavior.
 	got.Generation++
 	f.updateDeployment(got)
-	require.NoError(t, f.reconcileDeployment(ctx, "c"))
-	next := f.deployment("c")
+	next := f.reconcileZone(ctx, "c")
 	require.True(t, next.Spec.Paused)
 	got.Status.ObservedGeneration = got.Generation
 	f.updateStatus(got)
-	require.NoError(t, f.reconcileDeployment(ctx, "c"))
-	next = f.deployment("c")
+	next = f.reconcileZone(ctx, "c")
 	require.False(t, next.Spec.Paused)
 }
 
@@ -121,8 +124,7 @@ func TestPhasedDeploymentRejectsInvalidDependencyGraph(t *testing.T) {
 			a, b := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a")
 			change(a)
 			f := phasedTestController(t, a, b)
-			require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
-			got := f.deployment("b")
+			got := f.reconcileZone(context.Background(), "b")
 			require.True(t, got.Spec.Paused)
 			require.Equal(t, config.RolloutDependencyPhaseWaiting, got.Annotations[config.RolloutDependencyPhaseAnnotationKey])
 		})
@@ -138,8 +140,7 @@ func TestPhasedDeploymentMissingDependencyRecovers(t *testing.T) {
 	require.Len(t, f.events.Events, 1, "unchanged failures must not flood events")
 	require.Equal(t, float64(1), testutil.ToFloat64(f.phase.WithLabelValues("b", "invalid")))
 	f.createDeployment(phasedTestDeployment("a", ""))
-	require.NoError(t, f.reconcileDeployment(ctx, "b"))
-	got := f.deployment("b")
+	got := f.reconcileZone(ctx, "b")
 	require.False(t, got.Spec.Paused)
 	require.NoError(t, f.client.AppsV1().Deployments("test").Delete(ctx, "b", metav1.DeleteOptions{}))
 	require.NoError(t, f.reconcile(ctx))
@@ -156,19 +157,16 @@ func TestPhasedDeploymentBypassExpiryAndManualPause(t *testing.T) {
 			b.Annotations[config.RolloutBypassUntilAnnotationKey] = now.Add(time.Minute).Format(time.RFC3339)
 			f := phasedTestController(t, b)
 			f.now = func() time.Time { return now }
-			require.NoError(t, f.reconcileDeployment(ctx, "b"))
-			got := f.deployment("b")
+			got := f.reconcileZone(ctx, "b")
 			require.Equal(t, manual, got.Spec.Paused)
 			now = now.Add(2 * time.Minute)
-			require.NoError(t, f.reconcileDeployment(ctx, "b"))
-			got = f.deployment("b")
+			got = f.reconcileZone(ctx, "b")
 			require.Equal(t, config.RolloutDependencyPhaseComplete, got.Annotations[config.RolloutDependencyPhaseAnnotationKey])
 			require.Equal(t, manual, got.Spec.Paused)
 			got.Annotations[config.RolloutRevisionAnnotationKey] = "release-3"
 			f.updateDeployment(got)
 			require.NoError(t, f.reconcileDeployment(ctx, "b"))
-			require.NoError(t, f.reconcileDeployment(ctx, "b"))
-			got = f.deployment("b")
+			got = f.reconcileZone(ctx, "b")
 			require.True(t, got.Spec.Paused)
 			require.Equal(t, config.RolloutDependencyPhaseWaiting, got.Annotations[config.RolloutDependencyPhaseAnnotationKey])
 		})
@@ -217,13 +215,11 @@ func TestPhasedDeploymentMultiplePredecessorsAndDurableCompletion(t *testing.T) 
 	a, b, c := phasedTestDeployment("a", ""), phasedTestDeployment("b", "a,c"), phasedTestDeployment("c", "")
 	c.Status.AvailableReplicas = 0
 	f := phasedTestController(t, a, b, c)
-	require.NoError(t, f.reconcileDeployment(ctx, "b"))
-	got := f.deployment("b")
+	got := f.reconcileZone(ctx, "b")
 	require.True(t, got.Spec.Paused)
 	c.Status.AvailableReplicas = 1
 	f.updateStatus(c)
-	require.NoError(t, f.reconcileDeployment(ctx, "b"))
-	got = f.deployment("b")
+	got = f.reconcileZone(ctx, "b")
 	require.False(t, got.Spec.Paused)
 	// Completion survives process restart, scaling and subsequent predecessor degradation.
 	a.Status.ReadyReplicas = 0
