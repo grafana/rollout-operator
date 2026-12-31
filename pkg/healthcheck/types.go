@@ -68,9 +68,20 @@ type Decision struct {
 	ShouldPause bool
 	// Reason is a human-readable explanation when ShouldPause or a warning/misconfiguration occurred.
 	Reason string
-	// RequeueAfter is the delay until a paused decision should be evaluated again.
+	// RequeueAfter is the delay until the next check is due, including when the
+	// current decision permits progress.
 	RequeueAfter time.Duration
 }
+
+// ComparisonException identifies a controller-proven transition that needs binding
+// validation but no historical metric comparison. Callers must establish the proof.
+type ComparisonException string
+
+const (
+	FirstZone         ComparisonException = "first zone"
+	InitialDeployment ComparisonException = "first deployment"
+	UnchangedRecovery ComparisonException = "unchanged recovery"
+)
 
 // Request is the input for a workload-neutral gate evaluation.
 // Namespace, TargetKind, TargetName, WorkloadUID, RolloutRevision, and RolloutStep
@@ -100,4 +111,8 @@ type Request struct {
 	StablePods        []*corev1.Pod
 	BaselineTime      time.Time
 	Now               time.Time
+	// ComparisonProblem describes unavailable or invalid comparison inputs. It is
+	// ignored only for an absent binding or a policy with every check disabled.
+	ComparisonProblem   string
+	ComparisonException ComparisonException
 }
