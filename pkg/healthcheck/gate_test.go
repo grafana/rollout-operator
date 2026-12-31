@@ -91,11 +91,11 @@ func TestGate_SelectorMismatchPauses(t *testing.T) {
 	require.Contains(t, decision.Reason, "selector does not match")
 }
 
-func TestGate_ConsecutiveFailures(t *testing.T) {
+func TestGate_FailuresRemainPaused(t *testing.T) {
 	check := testCheck()
-	check.FailurePolicy.ConsecutiveFailures = 3
-	check.FailurePolicy.ConsecutiveSuccesses = 1
-	check.FailurePolicy.ReevaluationInterval = time.Millisecond
+
+	check.RequiredSuccesses = 1
+	check.Interval = time.Millisecond
 	cfg := &Config{
 		Name:          "hc",
 		PrometheusURL: "http://prometheus",
@@ -131,14 +131,14 @@ func TestGate_ConsecutiveFailures(t *testing.T) {
 		decision := gate.Evaluate(context.Background(), req)
 		require.True(t, decision.ShouldPause, "iteration %d", i)
 		if i < 3 {
-			require.Contains(t, decision.Reason, "consecutive failures")
+			require.Contains(t, decision.Reason, "failed")
 		}
 	}
 }
 
 func TestGate_PausedDecisionReturnsNextEvaluationDelay(t *testing.T) {
 	check := testCheck()
-	check.FailurePolicy.ReevaluationInterval = time.Minute
+	check.Interval = time.Minute
 	cfg := &Config{
 		Name:          "hc",
 		PrometheusURL: "http://prometheus",
@@ -226,11 +226,12 @@ func TestGate_LogsPolicyOutcomeWithoutQueries(t *testing.T) {
 	require.False(t, strings.Contains(output, check.SuccessQuery))
 }
 
-func TestGate_WarnOnFailureExceeded(t *testing.T) {
+func TestGate_MeasuredFailureAlwaysPauses(t *testing.T) {
 	check := testCheck()
-	check.FailurePolicy.ConsecutiveFailures = 1
-	check.FailurePolicy.ExceededAction = ActionWarn
-	check.FailurePolicy.ReevaluationInterval = time.Millisecond
+
+	check.OnError = ResultPolicy{Action: ActionProceed, After: 1}
+	check.OnNoData = ResultPolicy{Action: ActionProceed, After: 1}
+	check.Interval = time.Millisecond
 	cfg := &Config{
 		Name:          "hc",
 		PrometheusURL: "http://prometheus",
@@ -253,15 +254,14 @@ func TestGate_WarnOnFailureExceeded(t *testing.T) {
 	req := requestForStatefulSet(sts)
 	req.Now = time.Now()
 	decision := gate.Evaluate(context.Background(), req)
-	require.False(t, decision.ShouldPause)
+	require.True(t, decision.ShouldPause)
 	require.NotEmpty(t, decision.Reason)
 }
 
 func TestGate_ErrorRetriesAcrossReconciles(t *testing.T) {
 	check := testCheck()
-	check.ErrorPolicy.MaxAttempts = 3
-	check.ErrorPolicy.RetryInterval = time.Millisecond
-	check.ErrorPolicy.ExhaustedAction = ActionPause
+	check.Interval = time.Millisecond
+	check.OnError = ResultPolicy{Action: ActionPause}
 	cfg := &Config{
 		Name:          "hc",
 		PrometheusURL: "http://prometheus",
@@ -289,19 +289,15 @@ func TestGate_ErrorRetriesAcrossReconciles(t *testing.T) {
 		req.Now = now.Add(time.Duration(i) * time.Second)
 		decision := gate.Evaluate(context.Background(), req)
 		require.True(t, decision.ShouldPause, "attempt %d", i)
-		if i < 3 {
-			require.Contains(t, decision.Reason, "attempt")
-		} else {
-			require.Contains(t, decision.Reason, "after 3 attempts")
-		}
+		require.Contains(t, decision.Reason, "consecutive error results")
 	}
 }
 
 func TestGate_ConsecutiveSuccessesRequired(t *testing.T) {
 	check := testCheck()
-	check.FailurePolicy.ConsecutiveSuccesses = 2
-	check.FailurePolicy.ConsecutiveFailures = 3
-	check.FailurePolicy.ReevaluationInterval = time.Millisecond
+	check.RequiredSuccesses = 2
+
+	check.Interval = time.Millisecond
 	cfg := &Config{
 		Name:          "hc",
 		PrometheusURL: "http://prometheus",
@@ -358,11 +354,11 @@ func requestForStatefulSet(sts *appsv1.StatefulSet) Request {
 	}
 }
 
-// A change of result kind starts a fresh streak; failures must not accumulate
-// through errors, nor query errors through no-data responses.
+// A change of result kind starts a fresh streak; neither errors nor missing data
+// count toward successful measurements or toward each other's exception threshold.
 func TestPolicyResultStreaks(t *testing.T) {
 	g := NewGate(nil, nil, nil, nil, log.NewNopLogger())
-	check := Check{Name: "check", ErrorPolicy: RetryPolicy{MaxAttempts: 2, ExhaustedAction: ActionWarn}, NoDataPolicy: RetryPolicy{MaxAttempts: 2, ExhaustedAction: ActionDisabled}, FailurePolicy: FailurePolicy{ConsecutiveSuccesses: 2, ConsecutiveFailures: 2, ExceededAction: ActionWarn}}
+	check := Check{Name: "check", OnError: ResultPolicy{After: 2, Action: ActionProceed}, OnNoData: ResultPolicy{After: 2, Action: ActionProceed}, RequiredSuccesses: 2}
 	for i, tc := range []struct {
 		result  EvaluationResult
 		outcome CheckOutcome
@@ -370,9 +366,9 @@ func TestPolicyResultStreaks(t *testing.T) {
 		{ResultPass, OutcomePause}, {ResultFail, OutcomePause},
 		{ResultPass, OutcomePause}, {ResultPass, OutcomePass},
 		{ResultError, OutcomePause}, {ResultNoData, OutcomePause},
-		{ResultError, OutcomePause}, {ResultError, OutcomeWarn},
-		{ResultNoData, OutcomePause}, {ResultNoData, OutcomeSkipped},
-		{ResultFail, OutcomePause}, {ResultFail, OutcomeWarn},
+		{ResultError, OutcomePause}, {ResultError, OutcomeProceed},
+		{ResultNoData, OutcomePause}, {ResultNoData, OutcomeProceed},
+		{ResultFail, OutcomePause}, {ResultFail, OutcomePause},
 		{ResultSkipped, OutcomeSkipped}, {ResultFail, OutcomePause},
 	} {
 		outcome, _ := g.applyCheckPolicy("workload", "policy", check, CheckEvaluation{Result: tc.result}, time.Unix(int64(i), 0))

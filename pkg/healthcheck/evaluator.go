@@ -117,6 +117,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvaluateRequest) EvaluateR
 }
 
 func (e *Evaluator) evaluateCheck(ctx context.Context, querier Querier, check Check, candidateMatchers, stableMatchers string, req EvaluateRequest) CheckEvaluation {
+	ctx, cancel := context.WithTimeout(ctx, check.Timeout)
+	defer cancel()
 	ev := CheckEvaluation{Name: check.Name}
 	if req.Namespace == "" || req.BaselineTime.IsZero() {
 		ev.Result = ResultError
@@ -140,11 +142,7 @@ func (e *Evaluator) evaluateCheck(ctx context.Context, querier Querier, check Ch
 	}
 	ev.CurrentValue = currentVal
 
-	baselineTS := req.BaselineTime
-	if baselineTS.IsZero() {
-		baselineTS = req.Now
-	}
-	baselineVal, result, errMsg := e.queryScalarOnce(ctx, querier, baselineQuery, baselineTS, req.RolloutGroup, check, "baseline")
+	baselineVal, result, errMsg := e.queryScalarOnce(ctx, querier, baselineQuery, req.BaselineTime, req.RolloutGroup, check, "baseline")
 	if result != ResultPass {
 		ev.Result = result
 		ev.Message = fmt.Sprintf("check %q baseline query: %s", check.Name, errMsg)
@@ -176,12 +174,10 @@ func (e *Evaluator) evaluateCheck(ctx context.Context, querier Querier, check Ch
 }
 
 // queryScalarOnce performs a single Prometheus query. Retries are applied by Gate across reconciles
-// using errorPolicy / noDataPolicy so the controller reconcile loop is not blocked on sleep.
+// using onError / onNoData so the controller reconcile loop is not blocked on sleep.
 func (e *Evaluator) queryScalarOnce(ctx context.Context, querier Querier, query string, ts time.Time, rolloutGroup string, check Check, queryType string) (*float64, EvaluationResult, string) {
-	qctx, cancel := context.WithTimeout(ctx, check.QueryTimeout)
 	start := time.Now()
-	value, warnings, err := querier.Query(qctx, query, ts)
-	cancel()
+	value, warnings, err := querier.Query(ctx, query, ts)
 	if e.metrics != nil {
 		e.metrics.QueryDuration.WithLabelValues(rolloutGroup, check.Name, queryType).Observe(time.Since(start).Seconds())
 	}
@@ -299,15 +295,4 @@ func joinRegex(values []string) string {
 		parts = append(parts, regexp.QuoteMeta(v))
 	}
 	return strings.Join(parts, "|")
-}
-
-func actionToOutcome(action FailureAction) CheckOutcome {
-	switch action {
-	case ActionWarn:
-		return OutcomeWarn
-	case ActionDisabled:
-		return OutcomeSkipped
-	default:
-		return OutcomePause
-	}
 }

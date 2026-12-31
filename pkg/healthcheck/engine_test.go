@@ -46,9 +46,9 @@ func TestGateIndependentDeadlines(t *testing.T) {
 	fast, slow := testCheck(), testCheck()
 	fast.Name = "fast"
 	slow.Name = "slow"
-	fast.ErrorPolicy.RetryInterval = 10 * time.Second
-	slow.FailurePolicy.ReevaluationInterval = time.Minute
-	slow.FailurePolicy.ConsecutiveSuccesses = 2
+	fast.Interval = 10 * time.Second
+	slow.Interval = time.Minute
+	slow.RequiredSuccesses = 2
 	g, q, _, req := engineFixture(t, fast, slow)
 	q.sequence = append([]func() (model.Value, error){func() (model.Value, error) { return nil, errors.New("unreachable") }}, sequence(1, 1, 1)...)
 	d := g.Evaluate(context.Background(), req)
@@ -61,14 +61,14 @@ func TestGateIndependentDeadlines(t *testing.T) {
 	require.True(t, d.ShouldPause)
 	require.Len(t, q.calls, 7, "only the due check may query")
 	require.Contains(t, d.Reason, "consecutive successes")
-	require.Equal(t, fast.FailurePolicy.ReevaluationInterval, d.RequeueAfter)
+	require.Equal(t, fast.Interval, d.RequeueAfter)
 }
 func TestGateStateInvalidation(t *testing.T) {
 	for _, change := range []string{"policy generation", "policy recreation", "workload", "workload recreation", "rollout revision", "rollout step", "binding removal", "selector mismatch"} {
 		t.Run(change, func(t *testing.T) {
 			c := testCheck()
-			c.FailurePolicy.ConsecutiveSuccesses = 2
-			c.FailurePolicy.ReevaluationInterval = time.Minute
+			c.RequiredSuccesses = 2
+			c.Interval = time.Minute
 			g, q, cfg, req := engineFixture(t, c)
 			q.sequence = sequence(1, 1, 1, 1, 1, 1)
 			require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
@@ -104,9 +104,8 @@ func TestGateStateInvalidation(t *testing.T) {
 }
 func TestGateErrorsBreakConsecutiveSuccesses(t *testing.T) {
 	c := testCheck()
-	c.FailurePolicy.ConsecutiveSuccesses = 2
-	c.FailurePolicy.ReevaluationInterval = time.Second
-	c.ErrorPolicy.RetryInterval = time.Second
+	c.RequiredSuccesses = 2
+	c.Interval = time.Second
 	g, q, _, req := engineFixture(t, c)
 	q.sequence = append(sequence(1, 1, 1), func() (model.Value, error) { return nil, errors.New("timeout") })
 	q.sequence = append(q.sequence, sequence(1, 1, 1)...)
@@ -127,8 +126,9 @@ func TestGateAllDisabledDoesNotCreateClient(t *testing.T) {
 func TestGateNoDataAndClientFailuresFollowPolicies(t *testing.T) {
 	for _, clientError := range []bool{false, true} {
 		c := testCheck()
-		c.NoDataPolicy = RetryPolicy{RetryInterval: time.Second, MaxAttempts: 2, ExhaustedAction: ActionWarn}
-		c.ErrorPolicy = c.NoDataPolicy
+		c.Interval = time.Second
+		c.OnNoData = ResultPolicy{After: 2, Action: ActionProceed}
+		c.OnError = c.OnNoData
 		g, q, _, req := engineFixture(t, c)
 		q.sequence = []func() (model.Value, error){func() (model.Value, error) { return model.Vector{}, nil }, func() (model.Value, error) { return model.Vector{}, nil }}
 		if clientError {
@@ -145,7 +145,7 @@ func TestGateNoDataAndClientFailuresFollowPolicies(t *testing.T) {
 }
 func TestGateSerializesConcurrentReconciles(t *testing.T) {
 	c := testCheck()
-	c.FailurePolicy.ReevaluationInterval = time.Minute
+	c.Interval = time.Minute
 	g, q, _, req := engineFixture(t, c)
 	q.sequence = sequence(1, 1, 1)
 	var wg sync.WaitGroup
@@ -158,7 +158,7 @@ func TestGateSerializesConcurrentReconciles(t *testing.T) {
 }
 func TestGateGroupMetricsAndEvents(t *testing.T) {
 	c := testCheck()
-	c.FailurePolicy.ReevaluationInterval = time.Minute
+	c.Interval = time.Minute
 	g, q, _, req := engineFixture(t, c)
 	reg := prometheus.NewRegistry()
 	g.metrics = NewMetrics(reg)
@@ -214,12 +214,13 @@ func (contextQuerier) Query(ctx context.Context, _ string, _ time.Time) (model.V
 	<-ctx.Done()
 	return nil, nil, ctx.Err()
 }
-func TestQueryDeadline(t *testing.T) {
+func TestCheckDeadline(t *testing.T) {
 	e := NewEvaluator(nil, nil, log.NewNopLogger())
 	c := testCheck()
-	c.QueryTimeout = time.Millisecond
-	_, result, _ := e.queryScalarOnce(context.Background(), contextQuerier{}, "query", time.Now(), "group", c, "current")
-	require.Equal(t, ResultError, result)
+	c.Timeout = time.Millisecond
+	req := EvaluateRequest{Namespace: "ns", CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0)}
+	result := e.evaluateCheck(context.Background(), contextQuerier{}, c, "candidate", "stable", req)
+	require.Equal(t, ResultError, result.Result)
 }
 
 type warningQuerier struct{}
@@ -252,9 +253,9 @@ func TestInvalidTargetsDoNotQuery(t *testing.T) {
 		require.Empty(t, q.calls)
 	}
 }
-func TestGateDisabledPolicyActionAndBindingMetrics(t *testing.T) {
+func TestGateExplicitDisableAndBindingMetrics(t *testing.T) {
 	c := testCheck()
-	c.FailurePolicy.ExceededAction = ActionDisabled
+	c.Disabled = true
 	g, q, cfg, req := engineFixture(t, c)
 	q.sequence = sequence(1, 1, 0)
 	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
@@ -349,8 +350,8 @@ func (q *blockingEvaluation) Query(ctx context.Context, _ string, _ time.Time) (
 }
 func TestForgetSerializesWithEvaluation(t *testing.T) {
 	c := testCheck()
-	c.FailurePolicy.ConsecutiveSuccesses = 2
-	c.FailurePolicy.ReevaluationInterval = time.Minute
+	c.RequiredSuccesses = 2
+	c.Interval = time.Minute
 	g, _, _, req := engineFixture(t, c)
 	q := &blockingEvaluation{started: make(chan struct{}), release: make(chan struct{})}
 	g.evaluator.factory = func(string) (Querier, error) { return q, nil }
@@ -426,13 +427,13 @@ func TestGateDiscardsResultsWhenPolicyChangesDuringQuery(t *testing.T) {
 
 func TestGateCancellationPreservesPolicyCounters(t *testing.T) {
 	c := testCheck()
-	c.FailurePolicy.ConsecutiveSuccesses = 2
+	c.RequiredSuccesses = 2
 	g, q, cfg, req := engineFixture(t, c)
 	q.sequence = sequence(1, 1, 1)
 	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
 	key := progressKey(requestStateKey(req), cfg.Name, c.Name)
 	before := *g.progress[key]
-	req.Now = req.Now.Add(c.FailurePolicy.ReevaluationInterval)
+	req.Now = req.Now.Add(c.Interval)
 	blocked := &blockingEvaluation{started: make(chan struct{}), release: make(chan struct{})}
 	g.evaluator.factory = func(string) (Querier, error) { return blocked, nil }
 	ctx, cancel := context.WithCancel(context.Background())
@@ -481,8 +482,8 @@ func TestExplicitBindingPausesAndRecoversWithoutStaleApproval(t *testing.T) {
 	for _, scenario := range []string{"missing policy", "invalid policy", "binding typo", "workload labels", "policy selector", "namespace mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
 			check := testCheck()
-			check.FailurePolicy.ConsecutiveSuccesses = 2
-			check.FailurePolicy.ReevaluationInterval = time.Minute
+			check.RequiredSuccesses = 2
+			check.Interval = time.Minute
 			g, q, cfg, req := engineFixture(t, check)
 			g.metrics = NewMetrics(prometheus.NewRegistry())
 			recorder := record.NewFakeRecorder(20)
@@ -572,7 +573,7 @@ func TestMissingBindingRecoveryAndExplicitOptOut(t *testing.T) {
 
 func TestObserverUnavailabilityDiscardsCachedApproval(t *testing.T) {
 	check := testCheck()
-	check.FailurePolicy.ConsecutiveSuccesses = 2
+	check.RequiredSuccesses = 2
 	g, q, cfg, req := engineFixture(t, check)
 	observer := &Observer{cache: newConfigCache()}
 	observer.ready.Store(true)
@@ -580,7 +581,7 @@ func TestObserverUnavailabilityDiscardsCachedApproval(t *testing.T) {
 	g.provider = observer
 	q.sequence = sequence(1, 1, 1, 1, 1, 1, 1, 1, 1)
 	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
-	req.Now = req.Now.Add(check.FailurePolicy.ReevaluationInterval)
+	req.Now = req.Now.Add(check.Interval)
 	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
 	observer.ready.Store(false)
 	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
@@ -589,4 +590,81 @@ func TestObserverUnavailabilityDiscardsCachedApproval(t *testing.T) {
 	decision := g.Evaluate(context.Background(), req)
 	require.True(t, decision.ShouldPause)
 	require.Contains(t, decision.Reason, "have 1")
+}
+
+// Every query in one measurement must receive the same deadline. Blocking the
+// baseline query consumes the remaining budget instead of starting a new timeout.
+type deadlineQuerier struct {
+	deadlines     []time.Time
+	blockBaseline bool
+}
+
+func (q *deadlineQuerier) Query(ctx context.Context, _ string, _ time.Time) (model.Value, promv1.Warnings, error) {
+	deadline, _ := ctx.Deadline()
+	q.deadlines = append(q.deadlines, deadline)
+	if q.blockBaseline && len(q.deadlines) == 2 {
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	return scalar(1), nil, nil
+}
+func TestCheckTimeoutSharedAcrossQueries(t *testing.T) {
+	for _, block := range []bool{false, true} {
+		q := &deadlineQuerier{blockBaseline: block}
+		c := testCheck()
+		c.Timeout = 20 * time.Millisecond
+		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
+		result := e.Evaluate(context.Background(), EvaluateRequest{Config: &Config{Checks: []Check{c}}, Namespace: "ns", CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0)})
+		require.NotEmpty(t, q.deadlines)
+		require.False(t, q.deadlines[0].IsZero())
+		for _, deadline := range q.deadlines {
+			require.Equal(t, q.deadlines[0], deadline)
+		}
+		if block {
+			require.Equal(t, ResultError, result.Checks[0].Result)
+			require.Equal(t, "baseline", result.Checks[0].QueryType)
+			require.Len(t, q.deadlines, 2, "must not run the success query after timeout")
+		} else {
+			require.Equal(t, ResultPass, result.Checks[0].Result)
+			require.Len(t, q.deadlines, 3)
+		}
+	}
+}
+
+func TestEveryOutcomeUsesSingleInterval(t *testing.T) {
+	for _, result := range []EvaluationResult{ResultPass, ResultFail, ResultError, ResultNoData} {
+		t.Run(string(result), func(t *testing.T) {
+			c := testCheck()
+			c.Interval = time.Minute
+			c.RequiredSuccesses = 2
+			g, q, _, req := engineFixture(t, c)
+			switch result {
+			case ResultPass:
+				q.sequence = sequence(1, 1, 1)
+			case ResultFail:
+				q.sequence = sequence(1, 1, 0)
+			case ResultError:
+				q.sequence = []func() (model.Value, error){func() (model.Value, error) { return nil, errors.New("unreachable") }}
+			case ResultNoData:
+				q.sequence = []func() (model.Value, error){func() (model.Value, error) { return model.Vector{}, nil }}
+			}
+			require.Equal(t, time.Minute, g.Evaluate(context.Background(), req).RequeueAfter)
+			calls := len(q.calls)
+			req.Now = req.Now.Add(30 * time.Second)
+			require.Equal(t, 30*time.Second, g.Evaluate(context.Background(), req).RequeueAfter)
+			require.Len(t, q.calls, calls)
+		})
+	}
+}
+
+func TestProceedExceptionCannotOverrideAnotherUnhealthyCheck(t *testing.T) {
+	permitted, healthy := testCheck(), testCheck()
+	permitted.Name = "optional-signal"
+	permitted.OnError = ResultPolicy{Action: ActionProceed, After: 1}
+	healthy.Name = "required-signal"
+	g, q, _, req := engineFixture(t, permitted, healthy)
+	q.sequence = append([]func() (model.Value, error){func() (model.Value, error) { return nil, errors.New("unreachable") }}, sequence(1, 1, 0)...)
+	decision := g.Evaluate(context.Background(), req)
+	require.True(t, decision.ShouldPause)
+	require.Contains(t, decision.Reason, "required-signal")
 }

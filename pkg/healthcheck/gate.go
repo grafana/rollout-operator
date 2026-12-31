@@ -144,7 +144,7 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 			continue
 		}
 		p := g.progress[progressKey(stateKey, cfg.Name, check.Name)]
-		if p == nil || !now.Before(p.lastEvalAt.Add(holdInterval(check, p.lastResult))) {
+		if p == nil || !now.Before(p.lastEvalAt.Add(check.Interval)) {
 			dueConfig.Checks = append(dueConfig.Checks, check)
 		}
 	}
@@ -257,7 +257,7 @@ func (g *Gate) finalize(req Request, decision Decision, emitEvent bool) Decision
 		return decision
 	}
 	if decision.Reason != "" {
-		action = "warn"
+		action = "proceed"
 		level.Warn(g.logger).Log(
 			"msg", "health check evaluation completed",
 			"rollout_group", req.RolloutGroup,
@@ -326,33 +326,29 @@ func (g *Gate) applyCheckPolicy(rolloutGroup, configName string, check Check, ev
 	p.lastOutcome, p.lastMessage = OutcomePause, ev.Message
 	switch ev.Result {
 	case ResultPass:
-		if p.consecutive >= check.FailurePolicy.ConsecutiveSuccesses {
+		if p.consecutive >= check.RequiredSuccesses {
 			p.lastOutcome, p.lastMessage = OutcomePass, ""
 		} else {
-			p.lastMessage = fmt.Sprintf("check %q needs %d consecutive successes (have %d)", check.Name, check.FailurePolicy.ConsecutiveSuccesses, p.consecutive)
+			p.lastMessage = fmt.Sprintf("check %q needs %d consecutive successes (have %d)", check.Name, check.RequiredSuccesses, p.consecutive)
 		}
 	case ResultFail:
 		if p.lastMessage == "" {
 			p.lastMessage = fmt.Sprintf("check %q failed", check.Name)
 		}
-		if p.consecutive >= check.FailurePolicy.ConsecutiveFailures {
-			p.lastOutcome = actionToOutcome(check.FailurePolicy.ExceededAction)
-		} else {
-			p.lastMessage = fmt.Sprintf("%s (%d/%d consecutive failures)", p.lastMessage, p.consecutive, check.FailurePolicy.ConsecutiveFailures)
-		}
+
 	case ResultError, ResultNoData:
-		policy, kind := check.ErrorPolicy, "error"
+		policy, kind := check.OnError, "error"
 		if ev.Result == ResultNoData {
-			policy, kind = check.NoDataPolicy, "no-data"
+			policy, kind = check.OnNoData, "no-data"
 		}
 		if p.lastMessage == "" {
 			p.lastMessage = kind + " on health check"
 		}
-		if p.consecutive < policy.MaxAttempts {
-			p.lastMessage = fmt.Sprintf("%s (attempt %d/%d)", p.lastMessage, p.consecutive, policy.MaxAttempts)
+		if policy.Action == ActionProceed && p.consecutive >= policy.After {
+			p.lastOutcome = OutcomeProceed
+			p.lastMessage = fmt.Sprintf("%s; explicitly proceeding after %d consecutive %s results", p.lastMessage, p.consecutive, kind)
 		} else {
-			p.lastOutcome = actionToOutcome(policy.ExhaustedAction)
-			p.lastMessage = fmt.Sprintf("%s after %d attempts", p.lastMessage, p.consecutive)
+			p.lastMessage = fmt.Sprintf("%s (%d consecutive %s results)", p.lastMessage, p.consecutive, kind)
 		}
 	}
 	return p.lastOutcome, p.lastMessage
@@ -384,7 +380,7 @@ func (g *Gate) cachedDecision(rolloutGroup string, cfg *Config, now time.Time) (
 			if pauseReason == "" {
 				pauseReason = prog.lastMessage
 			}
-		case OutcomeWarn:
+		case OutcomeProceed:
 			if warnReason == "" {
 				warnReason = prog.lastMessage
 			}
@@ -422,7 +418,7 @@ func (g *Gate) nextEvaluationDelayLocked(rolloutGroup string, cfg *Config, now t
 		if prog == nil || prog.lastEvalAt.IsZero() {
 			continue
 		}
-		due := prog.lastEvalAt.Add(holdInterval(check, prog.lastResult))
+		due := prog.lastEvalAt.Add(check.Interval)
 		if earliest.IsZero() || due.Before(earliest) {
 			earliest = due
 		}
@@ -455,8 +451,7 @@ func (g *Gate) logPolicyOutcome(stateKey, rolloutGroup, policy string, check Che
 		"result", ev.Result,
 		"action", outcome,
 		"consecutive_results", snapshot.consecutive,
-		"required_successes", check.FailurePolicy.ConsecutiveSuccesses,
-		"allowed_failures", check.FailurePolicy.ConsecutiveFailures,
+		"required_successes", check.RequiredSuccesses,
 	}
 	if ev.CurrentValue != nil {
 		keyvals = append(keyvals, "current_value", *ev.CurrentValue)
@@ -467,24 +462,7 @@ func (g *Gate) logPolicyOutcome(stateKey, rolloutGroup, policy string, check Che
 	if ev.QueryType != "" {
 		keyvals = append(keyvals, "query_type", ev.QueryType)
 	}
-	switch ev.Result {
-	case ResultError:
-		keyvals = append(keyvals, "attempt", snapshot.consecutive, "max_attempts", check.ErrorPolicy.MaxAttempts)
-	case ResultNoData:
-		keyvals = append(keyvals, "attempt", snapshot.consecutive, "max_attempts", check.NoDataPolicy.MaxAttempts)
-	}
 	logFn(g.logger).Log(keyvals...)
-}
-
-func holdInterval(check Check, last EvaluationResult) time.Duration {
-	switch last {
-	case ResultError:
-		return check.ErrorPolicy.RetryInterval
-	case ResultNoData:
-		return check.NoDataPolicy.RetryInterval
-	default:
-		return check.FailurePolicy.ReevaluationInterval
-	}
 }
 
 func (g *Gate) clearGroupProgress(rolloutGroup string) {

@@ -42,28 +42,16 @@ func scalar(v float64) model.Value {
 
 func testCheck() Check {
 	return Check{
-		Name:          "errors",
-		CurrentRange:  time.Minute,
-		BaselineRange: 2 * time.Minute,
-		QueryTimeout:  time.Second,
-		ErrorPolicy: RetryPolicy{
-			RetryInterval:   0,
-			MaxAttempts:     1,
-			ExhaustedAction: ActionPause,
-		},
-		NoDataPolicy: RetryPolicy{
-			RetryInterval:   0,
-			MaxAttempts:     1,
-			ExhaustedAction: ActionPause,
-		},
-		FailurePolicy: FailurePolicy{
-			ReevaluationInterval: time.Millisecond,
-			ConsecutiveFailures:  1,
-			ConsecutiveSuccesses: 1,
-			ExceededAction:       ActionPause,
-		},
-		Query:        `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
-		SuccessQuery: `(${current} < bool 1) or (${current} < bool (2 * ${baseline}))`,
+		Name:              "errors",
+		CurrentRange:      time.Minute,
+		BaselineRange:     2 * time.Minute,
+		Timeout:           time.Second,
+		Interval:          time.Millisecond,
+		RequiredSuccesses: 1,
+		OnError:           ResultPolicy{Action: ActionPause},
+		OnNoData:          ResultPolicy{Action: ActionPause},
+		Query:             `scalar(sum(rate(errors{${targetMatchers}}[${range}])))`,
+		SuccessQuery:      `(${current} < bool 1) or (${current} < bool (2 * ${baseline}))`,
 	}
 }
 
