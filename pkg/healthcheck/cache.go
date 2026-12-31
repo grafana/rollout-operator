@@ -23,7 +23,7 @@ type configCache struct {
 
 func newConfigCache() *configCache { return &configCache{entries: map[string]cachedConfig{}} }
 func (c *configCache) addOrUpdateRaw(obj *unstructured.Unstructured) (bool, int64, error) {
-	cfg, err := ParseAndValidate(obj)
+	cfg, err := Parse(obj)
 	updated, generation := c.store(obj.GetName(), cachedConfig{config: cfg, uid: string(obj.GetUID()), generation: obj.GetGeneration(), err: err})
 	return updated, generation, err
 }
@@ -55,7 +55,7 @@ func (c *configCache) delete(uid string, generation int64, name string) (bool, i
 }
 
 // Lookup returns (nil, nil) only when the policy is absent. An invalid policy
-// returns its validation error so the gate can pause instead of bypassing it.
+// returns its decoding or construction error so the gate can pause instead of bypassing it.
 func (c *configCache) Lookup(name string) (*Config, error) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()

@@ -53,7 +53,7 @@ func TestObserverLifecycleAndUpdates(t *testing.T) {
 	require.Eventually(t, func() bool { c := observedConfig(o, obj.GetName()); return c != nil && c.Generation == 2 }, time.Second, time.Millisecond)
 	invalid := updated.DeepCopy()
 	invalid.SetGeneration(3)
-	unstructured.RemoveNestedField(invalid.Object, "spec", "prometheusURL")
+	require.NoError(t, unstructured.SetNestedField(invalid.Object, int64(42), "spec", "prometheusURL"))
 	_, err = client.Resource(healthGVR).Namespace("ns").Update(ctx, invalid, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return observedConfig(o, obj.GetName()) == nil }, time.Second, time.Millisecond)

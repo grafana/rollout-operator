@@ -293,7 +293,7 @@ func TestInvalidPolicyPausesUntilCorrectedOrBindingRemoved(t *testing.T) {
 	require.NoError(t, err)
 	invalid := policy.DeepCopy()
 	invalid.SetGeneration(2)
-	unstructured.RemoveNestedField(invalid.Object, "spec", "prometheusURL")
+	require.NoError(t, unstructured.SetNestedField(invalid.Object, int64(42), "spec", "prometheusURL"))
 	_, _, err = cache.addOrUpdateRaw(invalid)
 	require.Error(t, err)
 	d := g.Evaluate(context.Background(), req)
@@ -393,7 +393,7 @@ func TestGateDiscardsResultsWhenPolicyChangesDuringQuery(t *testing.T) {
 				obj := observedPolicy()
 				obj.SetName(cfg.Name)
 				obj.SetGeneration(cfg.Generation + 1)
-				unstructured.RemoveNestedField(obj.Object, "spec", "prometheusURL")
+				require.NoError(t, unstructured.SetNestedField(obj.Object, int64(42), "spec", "prometheusURL"))
 				_, _, err := o.cache.addOrUpdateRaw(obj)
 				require.Error(t, err)
 			case "unready":
@@ -490,7 +490,7 @@ func TestExplicitBindingPausesAndRecoversWithoutStaleApproval(t *testing.T) {
 				cache := newConfigCache()
 				invalid := observedPolicy()
 				invalid.SetName(cfg.Name)
-				unstructured.RemoveNestedField(invalid.Object, "spec", "prometheusURL")
+				require.NoError(t, unstructured.SetNestedField(invalid.Object, int64(42), "spec", "prometheusURL"))
 				_, _, err := cache.addOrUpdateRaw(invalid)
 				require.Error(t, err)
 				g.provider = cache
