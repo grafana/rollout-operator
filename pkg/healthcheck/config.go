@@ -1,6 +1,7 @@
 package healthcheck
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -110,14 +111,23 @@ func ParseAndValidate(obj *unstructured.Unstructured) (*Config, error) {
 		Generation: obj.GetGeneration(),
 	}
 
-	prometheusURL, found, err := unstructured.NestedString(obj.Object, "spec", "prometheusURL")
-	if err != nil {
-		return nil, fmt.Errorf("invalid prometheusURL: %w", err)
+	// Decode the wire format once. Typed numeric fields reject fractional counts.
+	var spec struct {
+		PrometheusURL string               `json:"prometheusURL"`
+		Selector      metav1.LabelSelector `json:"selector"`
+		Checks        []checkSpec          `json:"checks"`
 	}
-	if !found || strings.TrimSpace(prometheusURL) == "" {
+	data, err := json.Marshal(obj.Object["spec"])
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return nil, fmt.Errorf("invalid health-check spec: %w", err)
+	}
+	cfg.PrometheusURL = strings.TrimSpace(spec.PrometheusURL)
+	if cfg.PrometheusURL == "" {
 		return nil, errors.New("invalid value: prometheusURL is required")
 	}
-	cfg.PrometheusURL = strings.TrimSpace(prometheusURL)
 	parsedURL, err := url.Parse(cfg.PrometheusURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid value: prometheusURL is not a valid URL: %w", err)
@@ -129,33 +139,21 @@ func ParseAndValidate(obj *unstructured.Unstructured) (*Config, error) {
 		return nil, errors.New("invalid value: prometheusURL must include a host")
 	}
 
-	if mlMap, found, err := unstructured.NestedStringMap(obj.Object, "spec", "selector", "matchLabels"); err != nil {
-		return nil, fmt.Errorf("invalid value: selector is not valid, got %v", err)
-	} else if !found || len(mlMap) == 0 {
+	if len(spec.Selector.MatchLabels) == 0 {
 		return nil, errors.New("invalid value: selector.matchLabels is required")
-	} else {
-		selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: mlMap})
-		if err != nil {
-			return nil, fmt.Errorf("invalid selector.matchLabels: %w", err)
-		}
-		cfg.Selector = selector
 	}
-
-	rawChecks, found, err := unstructured.NestedSlice(obj.Object, "spec", "checks")
+	// The CRD supports matchLabels only.
+	cfg.Selector, err = metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: spec.Selector.MatchLabels})
 	if err != nil {
-		return nil, fmt.Errorf("invalid checks: %w", err)
+		return nil, fmt.Errorf("invalid selector.matchLabels: %w", err)
 	}
-	if !found || len(rawChecks) == 0 {
+	if len(spec.Checks) == 0 {
 		return nil, errors.New("invalid value: checks must contain at least one entry")
 	}
 
 	seenNames := map[string]struct{}{}
-	for i, raw := range rawChecks {
-		checkMap, ok := raw.(map[string]interface{})
-		if !ok {
-			return nil, fmt.Errorf("invalid value: checks[%d] must be an object", i)
-		}
-		check, err := parseCheck(checkMap, i)
+	for i, raw := range spec.Checks {
+		check, err := raw.parse(i)
 		if err != nil {
 			return nil, err
 		}
@@ -169,218 +167,116 @@ func ParseAndValidate(obj *unstructured.Unstructured) (*Config, error) {
 	return cfg, nil
 }
 
-func parseCheck(m map[string]interface{}, index int) (Check, error) {
-	check := Check{
-		CurrentRange:  defaultCurrentRange,
-		BaselineRange: defaultBaselineRange,
-		QueryTimeout:  defaultQueryTimeout,
-		ErrorPolicy: RetryPolicy{
-			RetryInterval:   defaultErrorRetryInterval,
-			MaxAttempts:     defaultErrorMaxAttempts,
-			ExhaustedAction: ActionPause,
-		},
-		FailurePolicy: FailurePolicy{
-			ReevaluationInterval: defaultReevaluationInterval,
-			ConsecutiveFailures:  defaultConsecutiveFailures,
-			ConsecutiveSuccesses: defaultConsecutiveSuccesses,
-			ExceededAction:       ActionPause,
-		},
-		NoDataPolicy: RetryPolicy{
-			RetryInterval:   defaultNoDataRetryInterval,
-			MaxAttempts:     defaultNoDataMaxAttempts,
-			ExhaustedAction: ActionPause,
-		},
-	}
-
-	name, ok := m["name"].(string)
-	if !ok || strings.TrimSpace(name) == "" {
-		return Check{}, fmt.Errorf("invalid value: checks[%d].name is required", index)
-	}
-	check.Name = strings.TrimSpace(name)
-
-	query, ok := m["query"].(string)
-	if !ok || strings.TrimSpace(query) == "" {
-		return Check{}, fmt.Errorf("invalid value: checks[%d].query is required", index)
-	}
-	check.Query = query
-	if !strings.Contains(check.Query, placeholderTargetMatchers) {
-		return Check{}, fmt.Errorf("invalid value: checks[%d].query must contain %s", index, placeholderTargetMatchers)
-	}
-	if !strings.Contains(check.Query, placeholderRange) {
-		return Check{}, fmt.Errorf("invalid value: checks[%d].query must contain %s", index, placeholderRange)
-	}
-
-	successQuery, ok := m["successQuery"].(string)
-	if !ok || strings.TrimSpace(successQuery) == "" {
-		return Check{}, fmt.Errorf("invalid value: checks[%d].successQuery is required", index)
-	}
-	check.SuccessQuery = successQuery
-	if !strings.Contains(check.SuccessQuery, placeholderCurrent) {
-		return Check{}, fmt.Errorf("invalid value: checks[%d].successQuery must contain %s", index, placeholderCurrent)
-	}
-	if !strings.Contains(check.SuccessQuery, placeholderBaseline) {
-		return Check{}, fmt.Errorf("invalid value: checks[%d].successQuery must contain %s", index, placeholderBaseline)
-	}
-
-	if err := validatePlaceholders(check.Query, placeholderTargetMatchers, placeholderRange); err != nil {
-		return Check{}, fmt.Errorf("checks[%d].query: %w", index, err)
-	}
-	if err := validatePlaceholders(check.SuccessQuery, placeholderCurrent, placeholderBaseline); err != nil {
-		return Check{}, fmt.Errorf("checks[%d].successQuery: %w", index, err)
-	}
-	if v, found := m["currentRange"]; found {
-		d, err := parseDurationField(v, "currentRange", index)
-		if err != nil {
-			return Check{}, err
-		}
-		check.CurrentRange = d
-	}
-	if v, found := m["baselineRange"]; found {
-		d, err := parseDurationField(v, "baselineRange", index)
-		if err != nil {
-			return Check{}, err
-		}
-		check.BaselineRange = d
-	}
-	if v, found := m["disabled"]; found {
-		disabled, ok := v.(bool)
-		if !ok {
-			return Check{}, fmt.Errorf("invalid value: checks[%d].disabled must be a boolean", index)
-		}
-		check.Disabled = disabled
-	}
-	if v, found := m["errorPolicy"]; found {
-		policy, err := parseRetryPolicy(v, "errorPolicy", index, check.ErrorPolicy)
-		if err != nil {
-			return Check{}, err
-		}
-		check.ErrorPolicy = policy
-	}
-	if v, found := m["noDataPolicy"]; found {
-		policy, err := parseRetryPolicy(v, "noDataPolicy", index, check.NoDataPolicy)
-		if err != nil {
-			return Check{}, err
-		}
-		check.NoDataPolicy = policy
-	}
-	if v, found := m["failurePolicy"]; found {
-		policy, err := parseFailurePolicy(v, index, check.FailurePolicy)
-		if err != nil {
-			return Check{}, err
-		}
-		check.FailurePolicy = policy
-	}
-
-	return check, nil
+// Pointer fields distinguish omitted settings from invalid explicit zero values.
+// Defaults and validation live here for both admission and informer parsing.
+type retrySpec struct {
+	RetryInterval   *string        `json:"retryInterval"`
+	MaxAttempts     *int           `json:"maxAttempts"`
+	ExhaustedAction *FailureAction `json:"exhaustedAction"`
+}
+type failureSpec struct {
+	ReevaluationInterval *string        `json:"reevaluationInterval"`
+	ConsecutiveFailures  *int           `json:"consecutiveFailures"`
+	ConsecutiveSuccesses *int           `json:"consecutiveSuccesses"`
+	ExceededAction       *FailureAction `json:"exceededAction"`
+}
+type checkSpec struct {
+	Name          string      `json:"name"`
+	Query         string      `json:"query"`
+	SuccessQuery  string      `json:"successQuery"`
+	Disabled      bool        `json:"disabled"`
+	CurrentRange  *string     `json:"currentRange"`
+	BaselineRange *string     `json:"baselineRange"`
+	ErrorPolicy   retrySpec   `json:"errorPolicy"`
+	NoDataPolicy  retrySpec   `json:"noDataPolicy"`
+	FailurePolicy failureSpec `json:"failurePolicy"`
 }
 
-func parseRetryPolicy(v interface{}, field string, index int, defaults RetryPolicy) (RetryPolicy, error) {
-	m, ok := v.(map[string]interface{})
-	if !ok {
-		return RetryPolicy{}, fmt.Errorf("invalid value: checks[%d].%s must be an object", index, field)
+func (s checkSpec) parse(index int) (Check, error) {
+	c := Check{
+		Name: strings.TrimSpace(s.Name), Query: s.Query, SuccessQuery: s.SuccessQuery, Disabled: s.Disabled,
+		CurrentRange: defaultCurrentRange, BaselineRange: defaultBaselineRange, QueryTimeout: defaultQueryTimeout,
+		ErrorPolicy:   RetryPolicy{defaultErrorRetryInterval, defaultErrorMaxAttempts, ActionPause},
+		NoDataPolicy:  RetryPolicy{defaultNoDataRetryInterval, defaultNoDataMaxAttempts, ActionPause},
+		FailurePolicy: FailurePolicy{defaultReevaluationInterval, defaultConsecutiveFailures, defaultConsecutiveSuccesses, ActionPause},
 	}
-	policy := defaults
-	if raw, found := m["retryInterval"]; found {
-		d, err := parseDurationField(raw, field+".retryInterval", index)
-		if err != nil {
-			return RetryPolicy{}, err
+	if c.Name == "" {
+		return Check{}, fmt.Errorf("checks[%d].name is required", index)
+	}
+	for _, q := range []struct {
+		name, text   string
+		placeholders []string
+	}{
+		{"query", c.Query, []string{placeholderTargetMatchers, placeholderRange}},
+		{"successQuery", c.SuccessQuery, []string{placeholderCurrent, placeholderBaseline}},
+	} {
+		for _, placeholder := range q.placeholders {
+			if !strings.Contains(q.text, placeholder) {
+				return Check{}, fmt.Errorf("checks[%d].%s must contain %s", index, q.name, placeholder)
+			}
 		}
-		policy.RetryInterval = d
-	}
-	if raw, found := m["maxAttempts"]; found {
-		n, ok := asInt(raw)
-		if !ok || n < 1 {
-			return RetryPolicy{}, fmt.Errorf("invalid value: checks[%d].%s.maxAttempts must be >= 1", index, field)
-		}
-		policy.MaxAttempts = n
-	}
-	if raw, found := m["exhaustedAction"]; found {
-		action, err := parseFailureAction(raw, field+".exhaustedAction", index)
-		if err != nil {
-			return RetryPolicy{}, err
-		}
-		policy.ExhaustedAction = action
-	}
-	return policy, nil
-}
-
-func parseFailurePolicy(v interface{}, index int, defaults FailurePolicy) (FailurePolicy, error) {
-	m, ok := v.(map[string]interface{})
-	if !ok {
-		return FailurePolicy{}, fmt.Errorf("invalid value: checks[%d].failurePolicy must be an object", index)
-	}
-	policy := defaults
-	if raw, found := m["reevaluationInterval"]; found {
-		d, err := parseDurationField(raw, "failurePolicy.reevaluationInterval", index)
-		if err != nil {
-			return FailurePolicy{}, err
-		}
-		policy.ReevaluationInterval = d
-	}
-	if raw, found := m["consecutiveFailures"]; found {
-		n, ok := asInt(raw)
-		if !ok || n < 1 {
-			return FailurePolicy{}, fmt.Errorf("invalid value: checks[%d].failurePolicy.consecutiveFailures must be >= 1", index)
-		}
-		policy.ConsecutiveFailures = n
-	}
-	if raw, found := m["consecutiveSuccesses"]; found {
-		n, ok := asInt(raw)
-		if !ok || n < 1 {
-			return FailurePolicy{}, fmt.Errorf("invalid value: checks[%d].failurePolicy.consecutiveSuccesses must be >= 1", index)
-		}
-		policy.ConsecutiveSuccesses = n
-	}
-	if raw, found := m["exceededAction"]; found {
-		action, err := parseFailureAction(raw, "failurePolicy.exceededAction", index)
-		if err != nil {
-			return FailurePolicy{}, err
-		}
-		policy.ExceededAction = action
-	}
-	return policy, nil
-}
-
-func parseDurationField(v interface{}, field string, index int) (time.Duration, error) {
-	s, ok := v.(string)
-	if !ok || strings.TrimSpace(s) == "" {
-		return 0, fmt.Errorf("invalid value: checks[%d].%s must be a duration string", index, field)
-	}
-	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid value: checks[%d].%s is not a valid duration: %w", index, field, err)
-	}
-	if d <= 0 {
-		return 0, fmt.Errorf("invalid value: checks[%d].%s must be > 0", index, field)
-	}
-	return d, nil
-}
-
-func parseFailureAction(v interface{}, field string, index int) (FailureAction, error) {
-	s, ok := v.(string)
-	if !ok {
-		return "", fmt.Errorf("invalid value: checks[%d].%s must be a string", index, field)
-	}
-	switch FailureAction(s) {
-	case ActionPause, ActionWarn, ActionDisabled:
-		return FailureAction(s), nil
-	default:
-		return "", fmt.Errorf("invalid value: checks[%d].%s must be Pause, Warn, or Disabled", index, field)
-	}
-}
-
-func asInt(v interface{}) (int, bool) {
-	switch n := v.(type) {
-	case int64:
-		return int(n), true
-	case int:
-		return int(n), true
-	case float64:
-		if n == float64(int(n)) {
-			return int(n), true
+		if err := validatePlaceholders(q.text, q.placeholders...); err != nil {
+			return Check{}, fmt.Errorf("checks[%d].%s: %w", index, q.name, err)
 		}
 	}
-	return 0, false
+	for _, field := range []struct {
+		name   string
+		value  *string
+		target *time.Duration
+	}{
+		{"currentRange", s.CurrentRange, &c.CurrentRange},
+		{"baselineRange", s.BaselineRange, &c.BaselineRange},
+		{"errorPolicy.retryInterval", s.ErrorPolicy.RetryInterval, &c.ErrorPolicy.RetryInterval},
+		{"noDataPolicy.retryInterval", s.NoDataPolicy.RetryInterval, &c.NoDataPolicy.RetryInterval},
+		{"failurePolicy.reevaluationInterval", s.FailurePolicy.ReevaluationInterval, &c.FailurePolicy.ReevaluationInterval},
+	} {
+		if field.value == nil {
+			continue
+		}
+		duration, err := time.ParseDuration(*field.value)
+		if err != nil || duration <= 0 {
+			return Check{}, fmt.Errorf("checks[%d].%s must be a positive duration", index, field.name)
+		}
+		*field.target = duration
+	}
+	for _, field := range []struct {
+		name   string
+		value  *int
+		target *int
+	}{
+		{"errorPolicy.maxAttempts", s.ErrorPolicy.MaxAttempts, &c.ErrorPolicy.MaxAttempts},
+		{"noDataPolicy.maxAttempts", s.NoDataPolicy.MaxAttempts, &c.NoDataPolicy.MaxAttempts},
+		{"failurePolicy.consecutiveFailures", s.FailurePolicy.ConsecutiveFailures, &c.FailurePolicy.ConsecutiveFailures},
+		{"failurePolicy.consecutiveSuccesses", s.FailurePolicy.ConsecutiveSuccesses, &c.FailurePolicy.ConsecutiveSuccesses},
+	} {
+		if field.value == nil {
+			continue
+		}
+		if *field.value < 1 {
+			return Check{}, fmt.Errorf("checks[%d].%s must be >= 1", index, field.name)
+		}
+		*field.target = *field.value
+	}
+	for _, field := range []struct {
+		name   string
+		value  *FailureAction
+		target *FailureAction
+	}{
+		{"errorPolicy.exhaustedAction", s.ErrorPolicy.ExhaustedAction, &c.ErrorPolicy.ExhaustedAction},
+		{"noDataPolicy.exhaustedAction", s.NoDataPolicy.ExhaustedAction, &c.NoDataPolicy.ExhaustedAction},
+		{"failurePolicy.exceededAction", s.FailurePolicy.ExceededAction, &c.FailurePolicy.ExceededAction},
+	} {
+		if field.value == nil {
+			continue
+		}
+		switch *field.value {
+		case ActionPause, ActionWarn, ActionDisabled:
+			*field.target = *field.value
+		default:
+			return Check{}, fmt.Errorf("checks[%d].%s must be Pause, Warn, or Disabled", index, field.name)
+		}
+	}
+	return c, nil
 }
 
 var placeholderPattern = regexp.MustCompile(`\$\{[^}]*\}`)

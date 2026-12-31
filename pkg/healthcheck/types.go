@@ -32,8 +32,6 @@ const (
 // TargetPods describes pods for ${targetMatchers} substitution.
 type TargetPods struct {
 	Names []string
-	// Zones are optional metric target identifiers (typically the pod "name" label).
-	Zones []string
 }
 
 // EvaluateRequest holds inputs for evaluating a RolloutHealthCheck against a rollout group.
@@ -59,8 +57,7 @@ type CheckEvaluation struct {
 
 // EvaluateResponse is the aggregate raw result of all checks.
 type EvaluateResponse struct {
-	Checks  []CheckEvaluation
-	Results map[string]EvaluationResult
+	Checks []CheckEvaluation
 	// ClientError is set when the Prometheus client could not be created.
 	ClientError string
 }
