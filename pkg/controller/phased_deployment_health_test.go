@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -16,13 +15,20 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/grafana/rollout-operator/pkg/config"
 	"github.com/grafana/rollout-operator/pkg/healthcheck"
 	"github.com/grafana/rollout-operator/pkg/phased"
 )
+
+func deploymentHealthFixture(t *testing.T, objects ...runtime.Object) (*deploymentFixture, *controllerHealthGate) {
+	t.Helper()
+	f := phasedTestController(t, objects...)
+	gate := &controllerHealthGate{}
+	f.SetHealthCheck(gate)
+	return f, gate
+}
 
 func deploymentHealthZone(name, dep string) *appsv1.Deployment {
 	d := phasedTestDeployment(name, dep)
@@ -59,36 +65,41 @@ func addDeploymentHistory(t *testing.T, d *appsv1.Deployment, at time.Time) {
 	d.Annotations[config.RolloutDependencyPhaseAnnotationKey] = config.RolloutDependencyPhaseComplete
 	d.Spec.Paused = false
 }
-func readDeployment(t *testing.T, client *fake.Clientset, name string) *appsv1.Deployment {
-	t.Helper()
-	d, err := client.AppsV1().Deployments("test").Get(context.Background(), name, metav1.GetOptions{})
-	require.NoError(t, err)
-	return d
+
+func (f *deploymentFixture) createPopulation(rs *appsv1.ReplicaSet, pod *corev1.Pod) {
+	f.t.Helper()
+	_, err := f.client.AppsV1().ReplicaSets("test").Create(context.Background(), rs, metav1.CreateOptions{})
+	require.NoError(f.t, err)
+	_, err = f.client.CoreV1().Pods("test").Create(context.Background(), pod, metav1.CreateOptions{})
+	require.NoError(f.t, err)
+}
+
+func (f *deploymentFixture) updatePod(pod *corev1.Pod) {
+	f.t.Helper()
+	_, err := f.client.CoreV1().Pods("test").Update(context.Background(), pod, metav1.UpdateOptions{})
+	require.NoError(f.t, err)
 }
 
 func TestDeploymentHealthBaselineBeforeReleaseAndRestart(t *testing.T) {
 	ctx := context.Background()
 	a := deploymentHealthZone("a", "")
 	rs, pod := deploymentHealthPopulation(a, false)
-	c, client, _ := phasedTestController(t, a, rs, pod)
-	gate := &controllerHealthGate{}
-	c.SetHealthCheck(gate)
+	f, gate := deploymentHealthFixture(t, a, rs, pod)
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	c.now = func() time.Time { return now }
-	require.NoError(t, c.reconcileDeployment(ctx, "a"))
-	saved := readDeployment(t, client, "a")
+	f.now = func() time.Time { return now }
+	require.NoError(t, f.reconcileDeployment(ctx, "a"))
+	saved := f.deployment("a")
 	require.True(t, saved.Spec.Paused, "persist history before release")
 	baseline, err := deploymentBaseline(saved)
 	require.NoError(t, err)
 	require.Equal(t, now, baseline.StartedAt)
 	require.Equal(t, pod.Name, baseline.Pods[0].Name)
 	require.Equal(t, pod.UID, baseline.Pods[0].UID)
-	restarted := NewPhasedDeploymentController(client, "test", time.Hour, prometheus.NewRegistry(), nil, log.NewNopLogger())
-	defer restarted.unregister()
+	restarted := f.restart()
 	restarted.SetHealthCheck(gate)
 	restarted.now = func() time.Time { return now.Add(time.Hour) }
 	require.NoError(t, restarted.reconcileDeployment(ctx, "a"))
-	released := readDeployment(t, client, "a")
+	released := f.deployment("a")
 	require.False(t, released.Spec.Paused)
 	require.Equal(t, saved.Annotations[phased.HealthBaselineAnnotation], released.Annotations[phased.HealthBaselineAnnotation])
 	require.Empty(t, gate.requests, "the first zone captures history without evaluating a predecessor")
@@ -101,15 +112,14 @@ func TestDeploymentHealthIndependentZoneTransitions(t *testing.T) {
 	addDeploymentHistory(t, a, at)
 	ar, ap := deploymentHealthPopulation(a, true)
 	br, bp := deploymentHealthPopulation(b, false)
-	c, client, _ := phasedTestController(t, a, b, d, ar, ap, br, bp)
-	gate := &controllerHealthGate{decision: healthcheck.Decision{ShouldPause: true, Reason: "regression", RequeueAfter: 2 * time.Second}}
-	c.SetHealthCheck(gate)
-	c.interval = time.Minute
-	c.now = func() time.Time { return at.Add(time.Minute) }
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
-	require.True(t, readDeployment(t, client, "b").Spec.Paused)
-	require.Empty(t, readDeployment(t, client, "b").Annotations[phased.HealthBaselineAnnotation], "B baseline must wait for A approval")
-	require.Equal(t, 2*time.Second, c.nextReconcileDelay())
+	f, gate := deploymentHealthFixture(t, a, b, d, ar, ap, br, bp)
+	gate.decision = healthcheck.Decision{ShouldPause: true, Reason: "regression", RequeueAfter: 2 * time.Second}
+	f.interval = time.Minute
+	f.now = func() time.Time { return at.Add(time.Minute) }
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	require.True(t, f.deployment("b").Spec.Paused)
+	require.Empty(t, f.deployment("b").Annotations[phased.HealthBaselineAnnotation], "B baseline must wait for A approval")
+	require.Equal(t, 2*time.Second, f.nextReconcileDelay())
 	require.Len(t, gate.requests, 1)
 	req := gate.requests[0]
 	require.Equal(t, "a", req.TargetName)
@@ -118,30 +128,27 @@ func TestDeploymentHealthIndependentZoneTransitions(t *testing.T) {
 	require.Equal(t, "a-old-pod", req.StablePods[0].Name)
 	require.Equal(t, at, req.BaselineTime)
 	gate.decision = healthcheck.Decision{}
-	require.NoError(t, c.reconcileDeployment(ctx, "b")) // capture B only after A passes
-	b = readDeployment(t, client, "b")
+	require.NoError(t, f.reconcileDeployment(ctx, "b")) // capture B only after A passes
+	b = f.deployment("b")
 	history, err := deploymentBaseline(b)
 	require.NoError(t, err)
 	require.Equal(t, at.Add(time.Minute), history.StartedAt)
 	require.Equal(t, "b-old-pod", history.Pods[0].Name)
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
-	require.False(t, readDeployment(t, client, "b").Spec.Paused)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	require.False(t, f.deployment("b").Spec.Paused)
 	require.NotEmpty(t, gate.forgotten)
-	require.NoError(t, client.CoreV1().Pods("test").Delete(ctx, bp.Name, metav1.DeleteOptions{}))
-	b = readDeployment(t, client, "b")
+	require.NoError(t, f.client.CoreV1().Pods("test").Delete(ctx, bp.Name, metav1.DeleteOptions{}))
+	b = f.deployment("b")
 	nr, np := deploymentHealthPopulation(b, true)
-	_, err = client.AppsV1().ReplicaSets("test").Create(ctx, nr, metav1.CreateOptions{})
-	require.NoError(t, err)
-	_, err = client.CoreV1().Pods("test").Create(ctx, np, metav1.CreateOptions{})
-	require.NoError(t, err)
+	f.createPopulation(nr, np)
 	gate.decision = healthcheck.Decision{ShouldPause: true, Reason: "B regressed"}
-	require.NoError(t, c.reconcileDeployment(ctx, "c"))
+	require.NoError(t, f.reconcileDeployment(ctx, "c"))
 	last := gate.requests[len(gate.requests)-1]
 	require.Equal(t, "b", last.TargetName)
 	require.Equal(t, "b-new-pod", last.CandidatePods[0].Name)
 	require.Equal(t, "b-old-pod", last.StablePods[0].Name)
 	require.Equal(t, history.StartedAt, last.BaselineTime)
-	require.True(t, readDeployment(t, client, "c").Spec.Paused, "A approval must not approve C")
+	require.True(t, f.deployment("c").Spec.Paused, "A approval must not approve C")
 }
 
 func TestDeploymentHealthRejectsUnsafeHistory(t *testing.T) {
@@ -171,13 +178,13 @@ func TestDeploymentHealthRejectsUnsafeHistory(t *testing.T) {
 				a.Annotations[phased.HealthBaselineAnnotation] = string(raw)
 			}
 			objects = append(objects, a, b, rs, pod)
-			c, client, _ := phasedTestController(t, objects...)
+			f := phasedTestController(t, objects...)
 			gate := &controllerHealthGate{}
 			if scenario != "disabled engine" {
-				c.SetHealthCheck(gate)
+				f.SetHealthCheck(gate)
 			}
-			require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-			require.True(t, readDeployment(t, client, "b").Spec.Paused)
+			require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+			require.True(t, f.deployment("b").Spec.Paused)
 			require.Empty(t, gate.requests)
 		})
 	}
@@ -191,12 +198,12 @@ func TestDeploymentHealthDiscardChangedInputs(t *testing.T) {
 			a, b := deploymentHealthZone("a", ""), phasedTestDeployment("b", "a")
 			addDeploymentHistory(t, a, time.Now().Add(-time.Hour))
 			rs, pod := deploymentHealthPopulation(a, true)
-			c, client, _ := phasedTestController(t, a, b, rs, pod)
+			f := phasedTestController(t, a, b, rs, pod)
 			entered, release := make(chan struct{}), make(chan struct{})
 			gate := &controllerHealthGate{onEvaluate: func() { close(entered); <-release }}
-			c.SetHealthCheck(gate)
+			f.SetHealthCheck(gate)
 			done := make(chan error, 1)
-			go func() { done <- c.reconcileDeployment(ctx, "b") }()
+			go func() { done <- f.reconcileDeployment(ctx, "b") }()
 			<-entered
 			switch scenario {
 			case "binding":
@@ -212,20 +219,17 @@ func TestDeploymentHealthDiscardChangedInputs(t *testing.T) {
 				a.DeletionTimestamp = &now
 			case "pod replacement":
 				pod.UID = "replacement"
-				_, err := client.CoreV1().Pods("test").Update(context.Background(), pod, metav1.UpdateOptions{})
-				require.NoError(t, err)
+				f.updatePod(pod)
 			case "target pause":
 				b.Annotations[config.RolloutHadPausedAnnotationKey] = "true"
-				_, err := client.AppsV1().Deployments("test").Update(context.Background(), b, metav1.UpdateOptions{})
-				require.NoError(t, err)
+				f.updateDeployment(b)
 			case "cancel":
 				cancel()
 			}
-			_, err := client.AppsV1().Deployments("test").Update(context.Background(), a, metav1.UpdateOptions{})
-			require.NoError(t, err)
+			f.updateDeployment(a)
 			close(release)
 			require.Error(t, <-done)
-			require.True(t, readDeployment(t, client, "b").Spec.Paused)
+			require.True(t, f.deployment("b").Spec.Paused)
 			require.NotEmpty(t, gate.forgotten)
 		})
 	}
@@ -244,19 +248,18 @@ func TestDeploymentHealthPersistenceFailureAndManualPause(t *testing.T) {
 			case "invalid record":
 				a.Annotations[phased.HealthBaselineAnnotation] = "invalid"
 			}
-			c, client, _ := phasedTestController(t, a, rs, pod)
-			c.SetHealthCheck(&controllerHealthGate{})
+			f, _ := deploymentHealthFixture(t, a, rs, pod)
 			if scenario == "write failed" {
-				client.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, fmt.Errorf("write failed") })
+				f.client.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, fmt.Errorf("write failed") })
 			}
-			err := c.reconcileDeployment(context.Background(), "a")
+			err := f.reconcileDeployment(context.Background(), "a")
 			if scenario == "write failed" {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
 			}
-			require.True(t, readDeployment(t, client, "a").Spec.Paused)
-			require.Equal(t, a.Annotations[phased.HealthBaselineAnnotation], readDeployment(t, client, "a").Annotations[phased.HealthBaselineAnnotation])
+			require.True(t, f.deployment("a").Spec.Paused)
+			require.Equal(t, a.Annotations[phased.HealthBaselineAnnotation], f.deployment("a").Annotations[phased.HealthBaselineAnnotation])
 		})
 	}
 }
@@ -268,11 +271,10 @@ func TestDeploymentHealthStateCleanup(t *testing.T) {
 			a, b := deploymentHealthZone("a", ""), phasedTestDeployment("b", "a")
 			addDeploymentHistory(t, a, time.Now().Add(-time.Hour))
 			rs, pod := deploymentHealthPopulation(a, true)
-			c, client, _ := phasedTestController(t, a, b, rs, pod)
-			gate := &controllerHealthGate{decision: healthcheck.Decision{ShouldPause: true}}
-			c.SetHealthCheck(gate)
-			require.NoError(t, c.reconcile(ctx))
-			require.NotEmpty(t, c.healthRequests["b"])
+			f, gate := deploymentHealthFixture(t, a, b, rs, pod)
+			gate.decision = healthcheck.Decision{ShouldPause: true}
+			require.NoError(t, f.reconcile(ctx))
+			require.NotEmpty(t, f.healthRequests["b"])
 			switch scenario {
 			case "complete":
 				gate.decision = healthcheck.Decision{}
@@ -281,33 +283,31 @@ func TestDeploymentHealthStateCleanup(t *testing.T) {
 			case "opt-out":
 				b.Labels = nil
 			case "delete":
-				require.NoError(t, client.AppsV1().Deployments("test").Delete(ctx, "b", metav1.DeleteOptions{}))
+				require.NoError(t, f.client.AppsV1().Deployments("test").Delete(ctx, "b", metav1.DeleteOptions{}))
 			case "remove binding":
 				delete(a.Annotations, config.RolloutHealthCheckAnnotationKey)
-				_, err := client.AppsV1().Deployments("test").Update(ctx, a, metav1.UpdateOptions{})
-				require.NoError(t, err)
+				f.updateDeployment(a)
 			case "new revision":
 				b.Annotations[config.RolloutRevisionAnnotationKey] = "release-3"
 			case "invalid revision":
 				b.Annotations[config.RolloutRevisionAnnotationKey] = ""
 			case "release conflict":
 				gate.decision = healthcheck.Decision{}
-				client.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+				f.client.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, fmt.Errorf("concurrent target change")
 				})
 			}
 			if scenario != "delete" {
-				_, err := client.AppsV1().Deployments("test").Update(ctx, b, metav1.UpdateOptions{})
-				require.NoError(t, err)
+				f.updateDeployment(b)
 			}
-			err := c.reconcile(ctx)
+			err := f.reconcile(ctx)
 			if scenario == "release conflict" {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
 			}
 			require.NotEmpty(t, gate.forgotten)
-			require.Empty(t, c.healthRequests["b"])
+			require.Empty(t, f.healthRequests["b"])
 		})
 	}
 }
@@ -317,24 +317,24 @@ func TestDeploymentHealthSharedEngineRecovery(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	addDeploymentHistory(t, a, at)
 	rs, pod := deploymentHealthPopulation(a, true)
-	c, client, _ := phasedTestController(t, a, b, rs, pod)
+	f := phasedTestController(t, a, b, rs, pod)
 	now := at.Add(time.Minute)
-	c.now = func() time.Time { return now }
+	f.now = func() time.Time { return now }
 	q := &healthQuerier{}
 	cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", RequiredSuccesses: 1, Interval: 2 * time.Second}}}
 	provider := &healthProvider{ready: true, cfg: cfg}
 	recording := &controllerHealthGate{delegate: healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())}
-	c.SetHealthCheck(recording)
-	require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-	require.True(t, readDeployment(t, client, "b").Spec.Paused)
+	f.SetHealthCheck(recording)
+	require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+	require.True(t, f.deployment("b").Spec.Paused)
 	calls := q.calls
-	require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
+	require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
 	require.Equal(t, calls, q.calls, "retry before policy deadline must not query again")
 	q.pass = true
 	now = now.Add(3 * time.Second)
-	require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-	require.False(t, readDeployment(t, client, "b").Spec.Paused)
-	require.Empty(t, c.healthRequests["b"])
+	require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+	require.False(t, f.deployment("b").Spec.Paused)
+	require.Empty(t, f.healthRequests["b"])
 	require.NotEmpty(t, recording.forgotten)
 }
 
@@ -342,8 +342,8 @@ func TestDeploymentHealthReconcilesAtPolicyDeadline(t *testing.T) {
 	a, b := deploymentHealthZone("a", ""), phasedTestDeployment("b", "a")
 	addDeploymentHistory(t, a, time.Now().Add(-time.Hour))
 	rs, pod := deploymentHealthPopulation(a, true)
-	c, client, _ := phasedTestController(t, a, b, rs, pod)
-	c.interval = time.Hour
+	f := phasedTestController(t, a, b, rs, pod)
+	f.interval = time.Hour
 	gate := &controllerHealthGate{}
 	gate.onEvaluate = func() {
 		gate.decision = healthcheck.Decision{}
@@ -351,14 +351,14 @@ func TestDeploymentHealthReconcilesAtPolicyDeadline(t *testing.T) {
 			gate.decision = healthcheck.Decision{ShouldPause: true, RequeueAfter: 20 * time.Millisecond}
 		}
 	}
-	c.SetHealthCheck(gate)
+	f.SetHealthCheck(gate)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stop, err := c.Start(ctx)
+	stop, err := f.Start(ctx)
 	require.NoError(t, err)
 	defer stop()
 	require.Eventually(t, func() bool {
-		got, err := client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
+		got, err := f.client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
 		return err == nil && !got.Spec.Paused
 	}, time.Second, 5*time.Millisecond, "policy deadline must wake controller before its hourly fallback")
 }
@@ -368,27 +368,24 @@ func TestDeploymentInitialRolloutValidatesBindingWithoutHistory(t *testing.T) {
 	a, b := deploymentHealthZone("a", ""), phasedTestDeployment("b", "a")
 	gateID, _ := phased.GateID(a)
 	a.Annotations[phased.HealthInitialRolloutAnnotation] = gateID
-	c, client, _ := phasedTestController(t, a, b)
+	f := phasedTestController(t, a, b)
 	q := &healthQuerier{pass: false}
 	provider := &healthProvider{ready: true}
 	engine := healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
-	c.SetHealthCheck(engine)
-	require.NoError(t, c.reconcileDeployment(ctx, "a"))
-	a = readDeployment(t, client, "a")
+	f.SetHealthCheck(engine)
+	require.NoError(t, f.reconcileDeployment(ctx, "a"))
+	a = f.deployment("a")
 	baseline, err := deploymentBaseline(a)
 	require.NoError(t, err)
 	require.True(t, baseline.Initial)
 	require.Empty(t, baseline.Pods)
-	require.NoError(t, c.reconcileDeployment(ctx, "a"))
-	require.False(t, readDeployment(t, client, "a").Spec.Paused)
-	a = readDeployment(t, client, "a")
+	require.NoError(t, f.reconcileDeployment(ctx, "a"))
+	require.False(t, f.deployment("a").Spec.Paused)
+	a = f.deployment("a")
 	rs, pod := deploymentHealthPopulation(a, true)
-	_, err = client.AppsV1().ReplicaSets("test").Create(ctx, rs, metav1.CreateOptions{})
-	require.NoError(t, err)
-	_, err = client.CoreV1().Pods("test").Create(ctx, pod, metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
-	require.True(t, readDeployment(t, client, "b").Spec.Paused, "first rollout must not silently bypass a missing explicit policy")
+	f.createPopulation(rs, pod)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	require.True(t, f.deployment("b").Spec.Paused, "first rollout must not silently bypass a missing explicit policy")
 	cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything()}
 	provider.cfg = cfg
 	for _, problem := range []string{"invalid", "selector", "namespace", "observer"} {
@@ -402,15 +399,15 @@ func TestDeploymentInitialRolloutValidatesBindingWithoutHistory(t *testing.T) {
 		case "observer":
 			provider.ready = false
 		}
-		require.NoError(t, c.reconcileDeployment(ctx, "b"))
-		require.True(t, readDeployment(t, client, "b").Spec.Paused, problem)
+		require.NoError(t, f.reconcileDeployment(ctx, "b"))
+		require.True(t, f.deployment("b").Spec.Paused, problem)
 		provider.err = nil
 		cfg.Selector = labels.Everything()
 		cfg.Namespace = "test"
 		provider.ready = true
 	}
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
-	require.False(t, readDeployment(t, client, "b").Spec.Paused)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	require.False(t, f.deployment("b").Spec.Paused)
 	require.Zero(t, q.calls, "initial rollout validates configuration without querying historical data")
 }
 
@@ -439,43 +436,39 @@ func TestDeploymentHealthIgnoresRetainedTerminalPods(t *testing.T) {
 				oldRS, retained := deploymentHealthPopulation(a, !current)
 				retained.Status.Phase = phase
 				retained.Status.Conditions = nil
-				c, client, _ := phasedTestController(t, a, rs, pod, oldRS, retained)
+				f := phasedTestController(t, a, rs, pod, oldRS, retained)
 				var err error
 				if !current {
-					c.SetHealthCheck(&controllerHealthGate{})
+					f.SetHealthCheck(&controllerHealthGate{})
 					gate, _ := phased.GateID(a)
-					_, err = c.captureDeploymentBaseline(context.Background(), a, gate)
+					_, err = f.captureDeploymentBaseline(context.Background(), a, gate)
 					require.NoError(t, err)
-					baseline, err := deploymentBaseline(readDeployment(t, client, "a"))
+					baseline, err := deploymentBaseline(f.deployment("a"))
 					require.NoError(t, err)
 					require.Len(t, baseline.Pods, 1)
 					require.Equal(t, pod.UID, baseline.Pods[0].UID)
 				} else {
 					addDeploymentHistory(t, a, time.Now().Add(-time.Hour))
-					_, err = client.AppsV1().Deployments("test").Update(context.Background(), a, metav1.UpdateOptions{})
-					require.NoError(t, err)
+					f.updateDeployment(a)
 					b := phasedTestDeployment("b", "a")
-					_, err = client.AppsV1().Deployments("test").Create(context.Background(), b, metav1.CreateOptions{})
-					require.NoError(t, err)
+					f.createDeployment(b)
 					recording := &controllerHealthGate{}
-					c.SetHealthCheck(recording)
-					require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-					require.False(t, readDeployment(t, client, "b").Spec.Paused)
+					f.SetHealthCheck(recording)
+					require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+					require.False(t, f.deployment("b").Spec.Paused)
 					require.Len(t, recording.requests, 1)
 					require.Len(t, recording.requests[0].CandidatePods, 1)
 				}
 				// Active old pods and terminating active pods still prevent authorization.
 				retained.Status.Phase = corev1.PodRunning
-				_, err = client.CoreV1().Pods("test").Update(context.Background(), retained, metav1.UpdateOptions{})
-				require.NoError(t, err)
-				_, err = c.deploymentPods(context.Background(), a, current)
+				f.updatePod(retained)
+				_, err = f.deploymentPods(context.Background(), a, current)
 				require.Error(t, err)
 				now := metav1.Now()
 				pod.DeletionTimestamp = &now
-				_, err = client.CoreV1().Pods("test").Update(context.Background(), pod, metav1.UpdateOptions{})
-				require.NoError(t, err)
-				require.NoError(t, client.CoreV1().Pods("test").Delete(context.Background(), retained.Name, metav1.DeleteOptions{}))
-				_, err = c.deploymentPods(context.Background(), a, current)
+				f.updatePod(pod)
+				require.NoError(t, f.client.CoreV1().Pods("test").Delete(context.Background(), retained.Name, metav1.DeleteOptions{}))
+				_, err = f.deploymentPods(context.Background(), a, current)
 				require.Error(t, err)
 			})
 		}
@@ -503,14 +496,14 @@ func TestDeploymentAllDisabledChecksRecoverWithoutHistory(t *testing.T) {
 				extra.UID = "extra"
 				objects = append(objects, extra)
 			}
-			c, client, _ := phasedTestController(t, objects...)
+			f := phasedTestController(t, objects...)
 			cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything(), Checks: []healthcheck.Check{{Name: "disabled", Disabled: true}, {Name: "enabled"}}}
 			provider := &healthProvider{ready: true, cfg: cfg}
 			q := &healthQuerier{pass: true}
 			engine := healthcheck.NewGate(provider, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
-			c.SetHealthCheck(engine)
-			require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-			require.True(t, readDeployment(t, client, "b").Spec.Paused, "one enabled check still requires history")
+			f.SetHealthCheck(engine)
+			require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+			require.True(t, f.deployment("b").Spec.Paused, "one enabled check still requires history")
 			require.Zero(t, q.calls)
 			cfg.Checks[1].Disabled = true
 			for _, invalid := range []string{"missing", "invalid", "selector", "namespace", "unready", "not ready"} {
@@ -527,24 +520,22 @@ func TestDeploymentAllDisabledChecksRecoverWithoutHistory(t *testing.T) {
 					provider.ready = false
 				case "not ready":
 					a.Status.ReadyReplicas = 0
-					_, err := client.AppsV1().Deployments("test").Update(context.Background(), a, metav1.UpdateOptions{})
-					require.NoError(t, err)
+					f.updateDeployment(a)
 				}
-				require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-				require.True(t, readDeployment(t, client, "b").Spec.Paused, invalid)
+				require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+				require.True(t, f.deployment("b").Spec.Paused, invalid)
 				provider.cfg = cfg
 				provider.err = nil
 				provider.ready = true
 				cfg.Namespace = "test"
 				cfg.Selector = labels.Everything()
 				a.Status.ReadyReplicas = *a.Spec.Replicas
-				_, err := client.AppsV1().Deployments("test").Update(context.Background(), a, metav1.UpdateOptions{})
-				require.NoError(t, err)
+				f.updateDeployment(a)
 			}
-			require.NoError(t, c.reconcileDeployment(context.Background(), "b"))
-			require.False(t, readDeployment(t, client, "b").Spec.Paused)
+			require.NoError(t, f.reconcileDeployment(context.Background(), "b"))
+			require.False(t, f.deployment("b").Spec.Paused)
 			require.Zero(t, q.calls, "all-disabled recovery must not query or invent history")
-			require.Empty(t, c.healthRequests["b"])
+			require.Empty(t, f.healthRequests["b"])
 		})
 	}
 }
@@ -555,30 +546,23 @@ func TestExistingZeroReplicaDeploymentDoesNotAcquireInitialException(t *testing.
 	zero := int32(0)
 	a.Spec.Replicas = &zero
 	a.Status = appsv1.DeploymentStatus{ObservedGeneration: a.Generation}
-	c, client, _ := phasedTestController(t, a)
-	recording := &controllerHealthGate{}
-	c.SetHealthCheck(recording)
-	require.NoError(t, c.reconcileDeployment(ctx, "a"))
-	a = readDeployment(t, client, "a")
+	f, recording := deploymentHealthFixture(t, a)
+	require.NoError(t, f.reconcileDeployment(ctx, "a"))
+	a = f.deployment("a")
 	baseline, err := deploymentBaseline(a)
 	require.NoError(t, err)
 	require.False(t, baseline.Initial, "empty pods without a trusted CREATE marker are not initial")
-	require.NoError(t, c.reconcileDeployment(ctx, "a"))
-	a = readDeployment(t, client, "a")
+	require.NoError(t, f.reconcileDeployment(ctx, "a"))
+	a = f.deployment("a")
 	one := int32(1)
 	a.Spec.Replicas = &one
 	a.Status = appsv1.DeploymentStatus{ObservedGeneration: a.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
-	_, err = client.AppsV1().Deployments("test").Update(ctx, a, metav1.UpdateOptions{})
-	require.NoError(t, err)
+	f.updateDeployment(a)
 	rs, pod := deploymentHealthPopulation(a, true)
-	_, err = client.AppsV1().ReplicaSets("test").Create(ctx, rs, metav1.CreateOptions{})
-	require.NoError(t, err)
-	_, err = client.CoreV1().Pods("test").Create(ctx, pod, metav1.CreateOptions{})
-	require.NoError(t, err)
-	_, err = client.AppsV1().Deployments("test").Create(ctx, phasedTestDeployment("b", "a"), metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
-	require.True(t, readDeployment(t, client, "b").Spec.Paused)
+	f.createPopulation(rs, pod)
+	f.createDeployment(phasedTestDeployment("b", "a"))
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
+	require.True(t, f.deployment("b").Spec.Paused)
 	require.Empty(t, recording.requests)
 }
 
@@ -597,29 +581,29 @@ func TestDeploymentDisabledPolicyRecheckedAfterOtherQuery(t *testing.T) {
 	z.Annotations[config.RolloutHealthCheckAnnotationKey] = "other"
 	ar, ap := deploymentHealthPopulation(a, true)
 	zr, zp := deploymentHealthPopulation(z, true)
-	c, client, _ := phasedTestController(t, a, z, b, ar, ap, zr, zp)
+	f := phasedTestController(t, a, z, b, ar, ap, zr, zp)
 	disabled := &healthcheck.Config{Name: "health", Namespace: "test", UID: "one", Selector: labels.Everything(), Checks: []healthcheck.Check{{Name: "check", Disabled: true}}}
 	enabled := &healthcheck.Config{Name: "other", Namespace: "test", UID: "two", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "check", Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, RequiredSuccesses: 1, Interval: time.Second}}}
 	q := &healthQuerier{pass: true, onQuery: func() { disabled.Checks[0].Disabled = false }}
 	engine := healthcheck.NewGate(deploymentPolicyProvider{"health": disabled, "other": enabled}, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
-	c.SetHealthCheck(engine)
-	require.NoError(t, c.reconcileDeployment(ctx, "b"))
+	f.SetHealthCheck(engine)
+	require.NoError(t, f.reconcileDeployment(ctx, "b"))
 	require.Positive(t, q.calls)
-	require.True(t, readDeployment(t, client, "b").Spec.Paused, "A's policy was enabled while Z queried; its missing history must block")
-	require.Empty(t, c.healthRequests["b"])
+	require.True(t, f.deployment("b").Spec.Paused, "A's policy was enabled while Z queried; its missing history must block")
+	require.Empty(t, f.healthRequests["b"])
 }
 
 func TestDeploymentPopulationReadsUseWorkloadSelector(t *testing.T) {
 	d := deploymentHealthZone("a", "")
 	rs, pod := deploymentHealthPopulation(d, false)
-	c, client, _ := phasedTestController(t, d, rs, pod)
+	f := phasedTestController(t, d, rs, pod)
 	for _, resource := range []string{"pods", "replicasets"} {
-		client.PrependReactor("list", resource, func(action ktesting.Action) (bool, runtime.Object, error) {
+		f.client.PrependReactor("list", resource, func(action ktesting.Action) (bool, runtime.Object, error) {
 			require.Equal(t, "name=a", action.(ktesting.ListAction).GetListRestrictions().Labels.String())
 			return false, nil, nil
 		})
 	}
-	pods, err := c.deploymentPods(context.Background(), d, false)
+	pods, err := f.deploymentPods(context.Background(), d, false)
 	require.NoError(t, err)
 	require.Len(t, pods, 1)
 }
