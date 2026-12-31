@@ -12,7 +12,6 @@ import (
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/labels"
 )
 
 type fakeQuerier struct {
@@ -55,55 +54,39 @@ func testCheck() Check {
 }
 
 func TestEvaluatorNonPassingResults(t *testing.T) {
-	baseCfg := &Config{
-		Name:          "hc",
-		PrometheusURL: "http://prometheus",
-		Selector:      labels.SelectorFromSet(labels.Set{"rollout-group": "ingester"}),
-		Checks:        []Check{testCheck()},
+	for _, tc := range []struct {
+		name      string
+		responses []func() (model.Value, error)
+		disabled  bool
+		want      EvaluationResult
+	}{
+		{"failed measurement", sequence(5, 0.1, 0), false, ResultFail},
+		{"no data", []func() (model.Value, error){func() (model.Value, error) { return model.Vector{}, nil }}, false, ResultNoData},
+		{"query error", []func() (model.Value, error){func() (model.Value, error) { return nil, errors.New("boom") }}, false, ResultError},
+		{"disabled", nil, true, ResultSkipped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := testCheck()
+			check.Disabled = tc.disabled
+			g, q, cfg, req := engineFixture(t, check)
+			q.sequence = tc.responses
+			var logs bytes.Buffer
+			g.evaluator.logger = log.NewLogfmtLogger(&logs)
+			resp := g.evaluator.Evaluate(context.Background(), EvaluateRequest{
+				Config: cfg, Namespace: req.Namespace, RolloutGroup: req.RolloutGroup,
+				CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}},
+				BaselineTime: req.BaselineTime, Now: req.Now,
+			})
+			require.Equal(t, tc.want, resp.Checks[0].Result)
+			if tc.disabled {
+				require.Empty(t, q.calls)
+			}
+			if tc.want == ResultError {
+				require.Contains(t, logs.String(), "msg=\"prometheus query failed\"")
+				require.Contains(t, logs.String(), "query_type=current")
+				require.Contains(t, logs.String(), "err=boom")
+				require.NotContains(t, logs.String(), check.Query)
+			}
+		})
 	}
-
-	t.Run("fail", func(t *testing.T) {
-		q := &fakeQuerier{sequence: []func() (model.Value, error){
-			func() (model.Value, error) { return scalar(5), nil },
-			func() (model.Value, error) { return scalar(0.1), nil },
-			func() (model.Value, error) { return scalar(0), nil },
-		}}
-		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
-		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: baseCfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultFail, resp.Checks[0].Result)
-	})
-
-	t.Run("no data", func(t *testing.T) {
-		q := &fakeQuerier{sequence: []func() (model.Value, error){
-			func() (model.Value, error) { return model.Vector{}, nil },
-		}}
-		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
-		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: baseCfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultNoData, resp.Checks[0].Result)
-	})
-
-	t.Run("error", func(t *testing.T) {
-		q := &fakeQuerier{sequence: []func() (model.Value, error){
-			func() (model.Value, error) { return nil, errors.New("boom") },
-		}}
-		var logs bytes.Buffer
-		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewLogfmtLogger(&logs))
-		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: baseCfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultError, resp.Checks[0].Result)
-		require.Contains(t, logs.String(), "msg=\"prometheus query failed\"")
-		require.Contains(t, logs.String(), "query_type=current")
-		require.Contains(t, logs.String(), "err=boom")
-		require.NotContains(t, logs.String(), baseCfg.Checks[0].Query)
-	})
-
-	t.Run("disabled check skipped", func(t *testing.T) {
-		cfg := *baseCfg
-		cfg.Checks = append([]Check(nil), baseCfg.Checks...)
-		cfg.Checks[0].Disabled = true
-		q := &fakeQuerier{}
-		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
-		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: &cfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultSkipped, resp.Checks[0].Result)
-		require.Empty(t, q.calls)
-	})
 }
