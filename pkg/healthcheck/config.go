@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -31,6 +32,13 @@ const (
 	defaultTimeout           = 10 * time.Second
 	defaultInterval          = 30 * time.Second
 	defaultRequiredSuccesses = 1
+
+	// Keep these admission cost bounds aligned with the CRD schema.
+	maxChecks              = 64
+	maxQueryBytes          = 16 * 1024
+	maxCheckNameCharacters = 256
+	maxURLBytes            = 8 * 1024
+	maxSelectorLabels      = 128
 )
 
 // ResultAction controls explicitly permitted progression without a measurement.
@@ -114,6 +122,15 @@ func ParseAndValidate(obj *unstructured.Unstructured) (*Config, error) {
 	if err := decoder.Decode(&spec); err != nil {
 		return nil, fmt.Errorf("invalid health-check spec: %w", err)
 	}
+	if len(spec.PrometheusURL) > maxURLBytes {
+		return nil, errors.New("prometheusURL must not exceed 8 KiB")
+	}
+	if len(spec.Selector.MatchLabels) > maxSelectorLabels {
+		return nil, errors.New("selector.matchLabels must not exceed 128 entries")
+	}
+	if len(spec.Checks) > maxChecks {
+		return nil, errors.New("checks must not exceed 64 entries")
+	}
 	cfg.PrometheusURL = strings.TrimSpace(spec.PrometheusURL)
 	if cfg.PrometheusURL == "" {
 		return nil, errors.New("invalid value: prometheusURL is required")
@@ -158,7 +175,8 @@ func ParseAndValidate(obj *unstructured.Unstructured) (*Config, error) {
 }
 
 // Pointer fields distinguish omitted settings from invalid explicit zero values.
-// Defaults and validation live here for both admission and informer parsing.
+// Runtime defaults and validation protect consumers of stored policies, including
+// objects created under older CRD schemas. Keep these checks aligned with the CRD.
 type resultPolicySpec struct {
 	Action ResultAction `json:"action"`
 	After  *int         `json:"after"`
@@ -207,6 +225,9 @@ func (s checkSpec) parse(index int) (Check, error) {
 		CurrentRange: defaultCurrentRange, BaselineRange: defaultBaselineRange,
 		Interval: defaultInterval, RequiredSuccesses: defaultRequiredSuccesses, Timeout: defaultTimeout,
 	}
+	if utf8.RuneCountInString(s.Name) > maxCheckNameCharacters {
+		return Check{}, fmt.Errorf("checks[%d].name must not exceed 256 characters", index)
+	}
 	if c.Name == "" {
 		return Check{}, fmt.Errorf("checks[%d].name is required", index)
 	}
@@ -217,6 +238,9 @@ func (s checkSpec) parse(index int) (Check, error) {
 		{"query", c.Query, []string{placeholderTargetMatchers, placeholderRange}},
 		{"successQuery", c.SuccessQuery, []string{placeholderCurrent, placeholderBaseline}},
 	} {
+		if len(q.text) > maxQueryBytes {
+			return Check{}, fmt.Errorf("checks[%d].%s must not exceed 16 KiB", index, q.name)
+		}
 		for _, placeholder := range q.placeholders {
 			if !strings.Contains(q.text, placeholder) {
 				return Check{}, fmt.Errorf("checks[%d].%s must contain %s", index, q.name, placeholder)

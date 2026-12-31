@@ -29,16 +29,32 @@ spec:
                     matchLabels:
                       type: object
                       minProperties: 1
+                      maxProperties: 128
+                      x-kubernetes-validations:
+                        - rule: "self.all(key, !format.qualifiedName().validate(key).hasValue())"
+                          message: selector keys must be valid Kubernetes label keys
                       additionalProperties:
                         type: string
+                        maxLength: 63
+                        pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$'
                 prometheusURL:
                   type: string
                   description: Base URL of the Prometheus HTTP API used to evaluate checks.
                   minLength: 1
+                  maxLength: 8192
+                  x-kubernetes-validations:
+                    - rule: "size(bytes(self)) <= 8192"
+                      message: prometheusURL must not exceed 8 KiB
+                    - rule: "isURL(self.trim()) && url(self.trim()).getScheme() in ['http', 'https'] && url(self.trim()).getHostname() != ''"
+                      message: prometheusURL must be an http or https URL with a host
                 checks:
                   type: array
                   description: Ordered list of PromQL health checks evaluated before progressing to the next rollout step.
                   minItems: 1
+                  maxItems: 64
+                  x-kubernetes-validations:
+                    - rule: "self.all(check, self.exists_one(other, other.name.trim() == check.name.trim()))"
+                      message: check names must be unique after trimming whitespace
                   items:
                     type: object
                     required:
@@ -50,16 +66,29 @@ spec:
                         type: string
                         description: Unique name of this check within the RolloutHealthCheck.
                         minLength: 1
+                        maxLength: 256
+                        x-kubernetes-validations:
+                          - rule: "self.trim() != ''"
+                            message: check name must not be blank
                       currentRange:
                         type: string
                         description: Range vector duration substituted for ${range} when evaluating candidate pods. Defaults to 5m.
+                        x-kubernetes-validations:
+                          - rule: "duration(self) > duration('0s')"
+                            message: must be a positive Go duration
                       baselineRange:
                         type: string
                         description: Range vector duration substituted for ${range} when evaluating stable pods at the pre-rollout timestamp. Defaults to 10m.
+                        x-kubernetes-validations:
+                          - rule: "duration(self) > duration('0s')"
+                            message: must be a positive Go duration
                       interval:
                         type: string
                         description: Minimum delay between evaluations, regardless of outcome. Defaults to 30s.
                         default: 30s
+                        x-kubernetes-validations:
+                          - rule: "duration(self) > duration('0s')"
+                            message: must be a positive Go duration
                       requiredSuccesses:
                         type: integer
                         description: Consecutive successful measurements needed to proceed. Every other result resets the streak.
@@ -69,6 +98,9 @@ spec:
                         type: string
                         description: Total time budget for one check, including current, historical and success queries. Defaults to 10s.
                         default: 10s
+                        x-kubernetes-validations:
+                          - rule: "duration(self) > duration('0s')"
+                            message: must be a positive Go duration
                       onError:
                         type: object
                         description: Behavior for query errors or timeouts. Defaults to Pause; Proceed is an explicit exception, not a successful measurement.
@@ -111,11 +143,33 @@ spec:
                         description: |
                           PromQL that must return exactly one scalar. Required placeholders: ${targetMatchers} (namespace and pod matchers) and ${range}.
                         minLength: 1
+                        maxLength: 16384
+                        x-kubernetes-validations:
+                          - rule: "size(bytes(self)) <= 16384"
+                            message: query must not exceed 16 KiB
+                          - rule: "self.contains('${targetMatchers}') && self.contains('${range}')"
+                            message: required placeholders are ${targetMatchers}, ${range}
+                          # Keep a closing delimiter when masking known tokens so
+                          # nested unknown placeholders cannot disappear during replacement.
+                          - rule: >-
+                              !self.replace('${targetMatchers}', '#}').replace('${range}', '#}').matches(r'\$\{[^}]*\}')
+                            message: unknown query placeholder
                       successQuery:
                         type: string
                         description: |
                           PromQL evaluated after substituting ${current} and ${baseline} scalars. Must return scalar 1 (pass) or 0 (fail).
                         minLength: 1
+                        maxLength: 16384
+                        x-kubernetes-validations:
+                          - rule: "size(bytes(self)) <= 16384"
+                            message: query must not exceed 16 KiB
+                          - rule: "self.contains('${current}') && self.contains('${baseline}')"
+                            message: required placeholders are ${current}, ${baseline}
+                          # Keep a closing delimiter when masking known tokens so
+                          # nested unknown placeholders cannot disappear during replacement.
+                          - rule: >-
+                              !self.replace('${current}', '#}').replace('${baseline}', '#}').matches(r'\$\{[^}]*\}')
+                            message: unknown query placeholder
   scope: Namespaced
   names:
     kind: RolloutHealthCheck

@@ -673,9 +673,10 @@ Depending on the failure scenario, the new leader may take time to start serving
 ## RolloutHealthCheck API (preparation)
 
 `RolloutHealthCheck` is a namespaced configuration API for health checks shared by
-workload rollout controllers. This release adds schema validation and the
-`/admission/rollout-health-check-validation` admission endpoint. It does not yet
-query Prometheus or gate rollout progression.
+workload rollout controllers. This release adds CRD schema and CEL admission
+validation, plus runtime parsing. It does not yet query Prometheus or gate rollout
+progression. No health-check validating webhook or running operator is required
+for policy admission.
 
 See [the example](development/rollout-health-check-example.yaml) for the API.
 The policy requires a nonempty `selector.matchLabels`, an HTTP(S) `prometheusURL`,
@@ -711,11 +712,21 @@ or action that permits an observed unhealthy measurement. The previous
 manifests to the fields above. All configured durations must be positive Go
 duration strings and all counts at least one.
 
-The Jsonnet library installs the CRD and validating webhook only when
-`_config.rollout_health_check_enabled: true`, which requires webhooks enabled.
-Deploy an image serving the new endpoint before enabling this option. The webhook
-validates CREATE and UPDATE in the operator's namespace and fails closed.
+The Jsonnet library installs the CRD when
+`_config.rollout_health_check_enabled: true`; webhooks need not be enabled.
+The API server validates CREATE and UPDATE in every namespace using schema and
+CEL rules, including durations, placeholders, label selectors, URLs, and unique
+check names. The label-key rule uses the CEL format library (Kubernetes 1.32+).
+CEL evaluation cost is bounded by limits of 64 checks, 16 KiB per query,
+256 characters per check name, 8 KiB per URL, and 128 selector labels.
+The Go parser retains equivalent semantic checks and size limits for stored policies, including
+objects admitted under an older schema. Invalid policies must pause a bound rollout.
 No watcher RBAC or rollout controller integration is introduced by this option.
+
+When upgrading an installation that used the health-check validating webhook,
+apply the new CRD and remove its old `rollout-health-check-validation-<namespace>`
+ValidatingWebhookConfiguration before removing the endpoint from the operator.
+Keep the separate ZPDB and workload admission webhooks.
 
 The `healthcheck` package defines parsed configuration, evaluator request/results,
 and workload-neutral gate request/decision types. Controllers supply candidate

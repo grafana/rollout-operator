@@ -85,10 +85,16 @@ spec:
                         when evaluating stable pods at the pre-rollout timestamp.
                         Defaults to 10m.
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a positive Go duration
+                        rule: duration(self) > duration('0s')
                     currentRange:
                       description: Range vector duration substituted for ${range}
                         when evaluating candidate pods. Defaults to 5m.
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a positive Go duration
+                        rule: duration(self) > duration('0s')
                     disabled:
                       description: When true, this check is skipped while other checks
                         remain active.
@@ -98,10 +104,17 @@ spec:
                       description: Minimum delay between evaluations, regardless of
                         outcome. Defaults to 30s.
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a positive Go duration
+                        rule: duration(self) > duration('0s')
                     name:
                       description: Unique name of this check within the RolloutHealthCheck.
+                      maxLength: 256
                       minLength: 1
                       type: string
+                      x-kubernetes-validations:
+                      - message: check name must not be blank
+                        rule: self.trim() != ''
                     onError:
                       default:
                         action: Pause
@@ -152,8 +165,17 @@ spec:
                     query:
                       description: |
                         PromQL that must return exactly one scalar. Required placeholders: ${targetMatchers} (namespace and pod matchers) and ${range}.
+                      maxLength: 16384
                       minLength: 1
                       type: string
+                      x-kubernetes-validations:
+                      - message: query must not exceed 16 KiB
+                        rule: size(bytes(self)) <= 16384
+                      - message: required placeholders are ${targetMatchers}, ${range}
+                        rule: self.contains('${targetMatchers}') && self.contains('${range}')
+                      - message: unknown query placeholder
+                        rule: '!self.replace(''${targetMatchers}'', ''#}'').replace(''${range}'',
+                          ''#}'').matches(r''\$\{[^}]*\}'')'
                     requiredSuccesses:
                       default: 1
                       description: Consecutive successful measurements needed to proceed.
@@ -163,34 +185,64 @@ spec:
                     successQuery:
                       description: |
                         PromQL evaluated after substituting ${current} and ${baseline} scalars. Must return scalar 1 (pass) or 0 (fail).
+                      maxLength: 16384
                       minLength: 1
                       type: string
+                      x-kubernetes-validations:
+                      - message: query must not exceed 16 KiB
+                        rule: size(bytes(self)) <= 16384
+                      - message: required placeholders are ${current}, ${baseline}
+                        rule: self.contains('${current}') && self.contains('${baseline}')
+                      - message: unknown query placeholder
+                        rule: '!self.replace(''${current}'', ''#}'').replace(''${baseline}'',
+                          ''#}'').matches(r''\$\{[^}]*\}'')'
                     timeout:
                       default: 10s
                       description: Total time budget for one check, including current,
                         historical and success queries. Defaults to 10s.
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a positive Go duration
+                        rule: duration(self) > duration('0s')
                   required:
                   - name
                   - query
                   - successQuery
                   type: object
+                maxItems: 64
                 minItems: 1
                 type: array
+                x-kubernetes-validations:
+                - message: check names must be unique after trimming whitespace
+                  rule: self.all(check, self.exists_one(other, other.name.trim() ==
+                    check.name.trim()))
               prometheusURL:
                 description: Base URL of the Prometheus HTTP API used to evaluate
                   checks.
+                maxLength: 8192
                 minLength: 1
                 type: string
+                x-kubernetes-validations:
+                - message: prometheusURL must not exceed 8 KiB
+                  rule: size(bytes(self)) <= 8192
+                - message: prometheusURL must be an http or https URL with a host
+                  rule: isURL(self.trim()) && url(self.trim()).getScheme() in ['http',
+                    'https'] && url(self.trim()).getHostname() != ''
               selector:
                 description: Selector preventing this policy from being attached to
                   an unrelated workload.
                 properties:
                   matchLabels:
                     additionalProperties:
+                      maxLength: 63
+                      pattern: ^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$
                       type: string
+                    maxProperties: 128
                     minProperties: 1
                     type: object
+                    x-kubernetes-validations:
+                    - message: selector keys must be valid Kubernetes label keys
+                      rule: self.all(key, !format.qualifiedName().validate(key).hasValue())
                 required:
                 - matchLabels
                 type: object
@@ -571,40 +623,6 @@ webhooks:
     - CREATE
     resources:
     - pods/eviction
-    scope: Namespaced
-  sideEffects: None
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingWebhookConfiguration
-metadata:
-  labels:
-    grafana.com/inject-rollout-operator-ca: "true"
-    grafana.com/namespace: default
-  name: rollout-health-check-validation-default
-webhooks:
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: rollout-operator
-      namespace: default
-      path: /admission/rollout-health-check-validation
-      port: 443
-  failurePolicy: Fail
-  name: rollout-health-check-validation-default.grafana.com
-  namespaceSelector:
-    matchLabels:
-      kubernetes.io/metadata.name: default
-  rules:
-  - apiGroups:
-    - rollout-operator.grafana.com
-    apiVersions:
-    - v1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - rollouthealthchecks
     scope: Namespaced
   sideEffects: None
 ---
