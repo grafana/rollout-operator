@@ -214,3 +214,20 @@ func TestDeploymentRollbackStillPreservesManualPause(t *testing.T) {
 	require.True(t, got.Spec.Paused)
 	require.Empty(t, got.Annotations[phased.HealthBaselineAnnotation])
 }
+
+func TestDeploymentCheckpointRejectsDifferentHistoricalTemplate(t *testing.T) {
+	d := deploymentHealthZone("a", "")
+	rs, pod := deploymentHealthPopulation(d, false)
+	gate, err := phased.GateID(d)
+	require.NoError(t, err)
+	setRecoveryCheckpoint(t, d, &phased.RecoveryCheckpoint{WorkloadUID: d.UID, UpgradeGate: gate, Template: "different-template"})
+	c, client, _ := phasedTestController(t, d, rs, pod)
+	c.SetHealthCheck(&controllerHealthGate{})
+	require.NoError(t, c.reconcileDeployment(context.Background(), d.Name))
+	saved := readDeployment(t, client, d.Name)
+	require.True(t, saved.Spec.Paused)
+	require.Empty(t, saved.Annotations[phased.HealthBaselineAnnotation])
+	cp, ok := phased.ReadRecoveryCheckpoint(saved)
+	require.True(t, ok)
+	require.True(t, cp.StartedAt.IsZero(), "mismatched history must not populate the checkpoint")
+}

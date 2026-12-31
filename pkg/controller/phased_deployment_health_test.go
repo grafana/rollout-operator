@@ -26,6 +26,7 @@ import (
 
 func deploymentHealthZone(name, dep string) *appsv1.Deployment {
 	d := phasedTestDeployment(name, dep)
+	d.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"name": name}}
 	d.Annotations[config.RolloutHealthCheckAnnotationKey] = "health"
 	d.Spec.Template = corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"name": name}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:2"}}}}
 	gate, _ := phased.GateID(d)
@@ -43,8 +44,8 @@ func deploymentHealthPopulation(d *appsv1.Deployment, current bool) (*appsv1.Rep
 	} else {
 		template.Spec.Containers[0].Image = "app:1"
 	}
-	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: d.Name + "-" + version, Namespace: d.Namespace, UID: types.UID(d.Name + "-" + version), OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}}, Spec: appsv1.ReplicaSetSpec{Template: template}}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: rs.Name + "-pod", Namespace: d.Namespace, UID: types.UID(rs.Name + "-pod"), OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}}, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: d.Name + "-" + version, Namespace: d.Namespace, Labels: template.Labels, UID: types.UID(d.Name + "-" + version), OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}}, Spec: appsv1.ReplicaSetSpec{Template: template}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: rs.Name + "-pod", Namespace: d.Namespace, Labels: template.Labels, UID: types.UID(rs.Name + "-pod"), OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}}, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 	return rs, pod
 }
 func addDeploymentHistory(t *testing.T, d *appsv1.Deployment, at time.Time) {
@@ -439,6 +440,13 @@ func TestDeploymentInitialRolloutValidatesBindingWithoutHistory(t *testing.T) {
 	require.Zero(t, q.calls, "initial rollout validates configuration without querying historical data")
 }
 
+func (g *controllerHealthGate) ValidateBinding(ctx context.Context, req healthcheck.Request) healthcheck.Decision {
+	if gate, ok := g.delegate.(DeploymentHealthGate); ok {
+		return gate.ValidateBinding(ctx, req)
+	}
+	return g.decision
+}
+
 func (g *controllerHealthGate) ComparisonRequired(ctx context.Context, req healthcheck.Request) (bool, healthcheck.Decision) {
 	if inspector, ok := g.delegate.(interface {
 		ComparisonRequired(context.Context, healthcheck.Request) (bool, healthcheck.Decision)
@@ -628,4 +636,19 @@ func TestDeploymentDisabledPolicyRecheckedAfterOtherQuery(t *testing.T) {
 	require.Positive(t, q.calls)
 	require.True(t, readDeployment(t, client, "b").Spec.Paused, "A's policy was enabled while Z queried; its missing history must block")
 	require.Empty(t, c.healthRequests["b"])
+}
+
+func TestDeploymentPopulationReadsUseWorkloadSelector(t *testing.T) {
+	d := deploymentHealthZone("a", "")
+	rs, pod := deploymentHealthPopulation(d, false)
+	c, client, _ := phasedTestController(t, d, rs, pod)
+	for _, resource := range []string{"pods", "replicasets"} {
+		client.PrependReactor("list", resource, func(action ktesting.Action) (bool, runtime.Object, error) {
+			require.Equal(t, "name=a", action.(ktesting.ListAction).GetListRestrictions().Labels.String())
+			return false, nil, nil
+		})
+	}
+	pods, err := c.deploymentPods(context.Background(), d, false)
+	require.NoError(t, err)
+	require.Len(t, pods, 1)
 }

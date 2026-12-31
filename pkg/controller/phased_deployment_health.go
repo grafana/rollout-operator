@@ -30,9 +30,17 @@ type deploymentHealthBaseline struct {
 	Pods           []healthBaselinePod `json:"pods"`
 }
 
+// DeploymentHealthGate makes policy inspection part of the controller contract.
+// Initial rollouts validate bindings; enabled comparisons also require history.
+type DeploymentHealthGate interface {
+	HealthGate
+	ValidateBinding(context.Context, healthcheck.Request) healthcheck.Decision
+	ComparisonRequired(context.Context, healthcheck.Request) (bool, healthcheck.Decision)
+}
+
 // SetHealthCheck must be called before Start. An explicit binding fails closed
 // when no engine is configured; unbound Deployments need no health-check API.
-func (c *PhasedDeploymentController) SetHealthCheck(gate HealthGate) { c.healthGate = gate }
+func (c *PhasedDeploymentController) SetHealthCheck(gate DeploymentHealthGate) { c.healthGate = gate }
 
 func (c *PhasedDeploymentController) nextReconcileDelay() time.Duration {
 	delay := c.interval
@@ -91,29 +99,35 @@ func deploymentBaseline(d *appsv1.Deployment) (*deploymentHealthBaseline, error)
 	return &b, nil
 }
 
-func sameDeploymentTemplate(a, b corev1.PodTemplateSpec) bool {
-	a, b = *a.DeepCopy(), *b.DeepCopy()
-	delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
-	delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
-	return equality.Semantic.DeepEqual(a, b)
-}
-
 // Follow controller ownership through ReplicaSets, rather than trusting labels
 // shared with unrelated workloads. Require a settled population on either side.
 func (c *PhasedDeploymentController) deploymentPods(ctx context.Context, d *appsv1.Deployment, current bool) ([]*corev1.Pod, error) {
-	sets, err := c.client.AppsV1().ReplicaSets(c.namespace).List(ctx, metav1.ListOptions{})
+	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	if d.Spec.Selector == nil || selector.Empty() {
+		return nil, fmt.Errorf("deployment %s requires a nonempty pod selector", d.Name)
+	}
+	options := metav1.ListOptions{LabelSelector: selector.String()}
+	sets, err := c.client.AppsV1().ReplicaSets(d.Namespace).List(ctx, options)
 	if err != nil {
 		return nil, err
 	}
 	owners := map[types.UID]bool{}
+	desiredTemplate := phased.TemplateFingerprint(d.Spec.Template)
+	checkpoint, hasCheckpoint := phased.ReadRecoveryCheckpoint(d)
+	gate, _ := phased.GateID(d)
+	verifyHistory := !current && hasCheckpoint && checkpoint.UpgradeGate == gate
 	for i := range sets.Items {
 		rs := &sets.Items[i]
 		owner := metav1.GetControllerOf(rs)
 		if owner != nil && owner.Kind == "Deployment" && owner.UID == d.UID {
-			owners[rs.UID] = sameDeploymentTemplate(rs.Spec.Template, d.Spec.Template)
+			template := phased.TemplateFingerprint(rs.Spec.Template)
+			owners[rs.UID] = (template == desiredTemplate) == current && (!verifyHistory || template == checkpoint.Template)
 		}
 	}
-	list, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{})
+	list, err := c.client.CoreV1().Pods(d.Namespace).List(ctx, options)
 	if err != nil {
 		return nil, err
 	}
@@ -128,11 +142,11 @@ func (c *PhasedDeploymentController) deploymentPods(ctx context.Context, d *apps
 		if owner == nil || owner.Kind != "ReplicaSet" {
 			continue
 		}
-		desired, owned := owners[owner.UID]
+		matches, owned := owners[owner.UID]
 		if !owned {
 			continue
 		}
-		if desired != current || pod.DeletionTimestamp != nil {
+		if !matches || pod.DeletionTimestamp != nil {
 			return nil, fmt.Errorf("zone %s pod population is not settled on the expected version", d.Name)
 		}
 		ready := false
@@ -176,41 +190,41 @@ func (c *PhasedDeploymentController) captureDeploymentBaseline(ctx context.Conte
 	for _, pod := range pods {
 		baseline.Pods = append(baseline.Pods, healthBaselinePod{Name: pod.Name, UID: pod.UID, Zone: pod.Labels[corev1.LabelTopologyZone]})
 	}
-	data, err := json.Marshal(baseline)
-	if err != nil {
-		return false, err
-	}
-	annotations := map[string]string{phased.HealthBaselineAnnotation: string(data)}
+	annotations := map[string]string{}
 	if checkpoint, ok := phased.ReadRecoveryCheckpoint(d); ok && checkpoint.UpgradeGate == gate {
 		checkpoint.StartedAt = baseline.StartedAt
 		checkpoint.Pods = nil
 		for _, pod := range baseline.Pods {
 			checkpoint.Pods = append(checkpoint.Pods, phased.RecoveryPod{Name: pod.Name, UID: pod.UID, Zone: pod.Zone})
 		}
-		// The old ReplicaSet must actually be the template recorded by admission.
-		if err := c.verifyCheckpointPopulation(ctx, d, checkpoint, pods); err != nil {
-			return false, err
-		}
 		encoded, _ := json.Marshal(checkpoint)
 		annotations[phased.RecoveryCheckpointAnnotation] = string(encoded)
 	}
+	// Persist before releasing; the next reconciliation revalidates predecessors.
+	return false, c.persistDeploymentBaseline(ctx, d, baseline, annotations)
+}
+
+// Both upgrades and recoveries write history with the same identity precondition.
+func (c *PhasedDeploymentController) persistDeploymentBaseline(ctx context.Context, d *appsv1.Deployment, baseline deploymentHealthBaseline, annotations map[string]string) error {
+	data, err := json.Marshal(baseline)
+	if err != nil {
+		return err
+	}
+	annotations[phased.HealthBaselineAnnotation] = string(data)
 	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
-		"uid": d.UID, "resourceVersion": d.ResourceVersion,
-		"annotations": annotations,
+		"uid": d.UID, "resourceVersion": d.ResourceVersion, "annotations": annotations,
 	}})
 	if err != nil {
-		return false, err
+		return err
 	}
-	result, err := c.client.AppsV1().Deployments(c.namespace).Patch(ctx, d.Name, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: "rollout-operator"})
+	result, err := c.client.AppsV1().Deployments(d.Namespace).Patch(ctx, d.Name, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: "rollout-operator"})
 	if err != nil {
-		return false, err
+		return err
 	}
 	if result.Annotations[phased.HealthBaselineAnnotation] != string(data) {
-		return false, fmt.Errorf("admission did not persist baseline")
+		return fmt.Errorf("admission did not persist baseline")
 	}
-	// Re-read workloads and re-evaluate predecessors before releasing. No pod
-	// replacement is authorized unless the zone's record was durably persisted.
-	return false, nil
+	return nil
 }
 
 func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, target *appsv1.Deployment, deps []string, deployments map[string]*appsv1.Deployment) (bool, error) {
@@ -243,7 +257,7 @@ func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, 
 			}
 		}
 		targetGate, _ := phased.GateID(target)
-		identities := make([]healthBaselinePod, 0, len(pods))
+		var identities []healthBaselinePod
 		for _, pod := range pods {
 			identities = append(identities, healthBaselinePod{Name: pod.Name, UID: pod.UID, Zone: pod.Labels[corev1.LabelTopologyZone]})
 		}
@@ -255,7 +269,7 @@ func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, 
 			CandidatePods: pods, StablePods: stable, BaselineTime: baselineTime, Now: c.now(),
 		}
 		c.rememberHealth(target.Name, name, req)
-		required, decision := c.comparisonRequired(ctx, req)
+		required, decision := c.healthGate.ComparisonRequired(ctx, req)
 		if !decision.ShouldPause && !required {
 			// Explicit all-disabled policies do not need comparison inputs.
 			skipped[name] = req
@@ -275,11 +289,7 @@ func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, 
 				return false, nil
 			}
 			if baseline.Unchanged {
-				var unchanged []healthBaselinePod
-				for _, pod := range pods {
-					unchanged = append(unchanged, healthBaselinePod{Name: pod.Name, UID: pod.UID, Zone: pod.Labels[corev1.LabelTopologyZone]})
-				}
-				if healthDigest(unchanged) != healthDigest(baseline.Pods) {
+				if healthDigest(identities) != healthDigest(baseline.Pods) {
 					c.forgetHealth(target.Name)
 					c.report(target, "health-blocked", "Zone "+name+" changed after its unchanged recovery was recorded")
 					return false, nil
@@ -292,13 +302,7 @@ func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, 
 				return false, nil
 			}
 			if baseline.Initial || baseline.Unchanged {
-				validator, ok := c.healthGate.(interface {
-					ValidateBinding(context.Context, healthcheck.Request) healthcheck.Decision
-				})
-				if !ok {
-					return false, fmt.Errorf("health gate does not support initial-rollout binding validation")
-				}
-				decision = validator.ValidateBinding(ctx, req)
+				decision = c.healthGate.ValidateBinding(ctx, req)
 			} else {
 				decision = c.healthGate.Evaluate(ctx, req)
 			}
@@ -332,7 +336,7 @@ func (c *PhasedDeploymentController) checkDeploymentHealth(ctx context.Context, 
 	// A different predecessor may have taken time to query. Do not release on
 	// an all-disabled policy that was enabled or invalidated in the meantime.
 	for name, req := range skipped {
-		required, decision := c.comparisonRequired(ctx, req)
+		required, decision := c.healthGate.ComparisonRequired(ctx, req)
 		if required || decision.ShouldPause {
 			c.forgetHealth(target.Name)
 			c.report(target, "health-blocked", "Zone "+name+" policy changed before release")
@@ -362,15 +366,4 @@ func (c *PhasedDeploymentController) revalidateDeployments(ctx context.Context, 
 		}
 	}
 	return nil
-}
-
-// Gates without policy inspection still require comparison; only the shared engine can
-// explicitly declare that a valid policy has no enabled checks.
-func (c *PhasedDeploymentController) comparisonRequired(ctx context.Context, req healthcheck.Request) (bool, healthcheck.Decision) {
-	if inspector, ok := c.healthGate.(interface {
-		ComparisonRequired(context.Context, healthcheck.Request) (bool, healthcheck.Decision)
-	}); ok {
-		return inspector.ComparisonRequired(ctx, req)
-	}
-	return true, healthcheck.Decision{}
 }
