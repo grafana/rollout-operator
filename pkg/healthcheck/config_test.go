@@ -18,10 +18,10 @@ func validHealthCheck() *unstructured.Unstructured {
 	})
 }
 
-func TestParseAndValidate(t *testing.T) {
+func TestParse(t *testing.T) {
 	t.Run("valid defaults", func(t *testing.T) {
 		obj := validHealthCheck()
-		cfg, err := ParseAndValidate(obj)
+		cfg, err := Parse(obj)
 		require.NoError(t, err)
 		require.Equal(t, "ingester-cell-health", cfg.Name)
 		require.Equal(t, "http://prometheus:9090", cfg.PrometheusURL)
@@ -40,7 +40,7 @@ func TestParseAndValidate(t *testing.T) {
 		check["interval"], check["requiredSuccesses"], check["timeout"] = "5s", int64(2), "3s"
 		check["onError"] = map[string]interface{}{"action": "Proceed", "after": int64(3)}
 		check["onNoData"] = map[string]interface{}{"action": "Proceed"}
-		cfg, err := ParseAndValidate(obj)
+		cfg, err := Parse(obj)
 		require.NoError(t, err)
 		c := cfg.Checks[0]
 		require.Equal(t, 5*time.Second, c.Interval)
@@ -63,77 +63,25 @@ func mockHealthCheckUnstructured(spec map[string]interface{}) *unstructured.Unst
 	}}
 }
 
-func TestRejectInvalidConfiguration(t *testing.T) {
-
+// Admission owns policy constraints. The parser must still return no usable
+// configuration when decoding or runtime construction fails.
+func TestParseUnusableConfiguration(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		path  []string
-		value interface{}
+		name, field string
+		value       interface{}
 	}{
-		{"wrong version", []string{"apiVersion"}, "example.com/v1"},
-		{"wrong kind", []string{"kind"}, "ConfigMap"},
-		{"invalid selector key", []string{"spec", "selector", "matchLabels"}, map[string]interface{}{"bad key": "value"}},
-		{"invalid selector value", []string{"spec", "selector", "matchLabels"}, map[string]interface{}{"app": "bad value"}},
-		{"empty selector", []string{"spec", "selector", "matchLabels"}, map[string]interface{}{}},
-		{"empty checks", []string{"spec", "checks"}, []interface{}{}},
-		{"invalid scheme", []string{"spec", "prometheusURL"}, "file:///tmp/data"},
-		{"missing host", []string{"spec", "prometheusURL"}, "http://:9090"},
+		{"decode", "checks", "not an array"},
+		{"duration", "checks", []interface{}{map[string]interface{}{"name": "check", "timeout": "tomorrow"}}},
+		{"selector", "selector", map[string]interface{}{"matchLabels": map[string]interface{}{"bad key": "value"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := validHealthCheck()
-			require.NoError(t, unstructured.SetNestedField(obj.Object, tc.value, tc.path...))
-			_, err := ParseAndValidate(obj)
+			obj.Object["spec"].(map[string]interface{})[tc.field] = tc.value
+			cfg, err := Parse(obj)
 			require.Error(t, err)
+			require.Nil(t, cfg)
 		})
 	}
-	for _, tc := range []struct {
-		name  string
-		field string
-		value interface{}
-	}{
-		{"zero range", "currentRange", "0s"}, {"negative range", "baselineRange", "-1m"},
-		{"bad duration", "currentRange", "tomorrow"}, {"nonboolean disabled", "disabled", "true"},
-		{"unknown query placeholder", "query", `${typo} + sum(rate(errors{${targetMatchers}}[${range}]))`},
-		{"unknown success placeholder", "successQuery", `${current} < bool (${baseline} + ${typo})`},
-		{"missing target matchers", "query", `scalar(1)`},
-		{"missing baseline", "successQuery", `${current} < bool 1`},
-		{"fractional after", "onError", map[string]interface{}{"action": "Proceed", "after": 1.5}},
-		{"zero after", "onNoData", map[string]interface{}{"action": "Proceed", "after": int64(0)}},
-		{"pause after", "onError", map[string]interface{}{"action": "Pause", "after": int64(2)}},
-		{"missing action", "onNoData", map[string]interface{}{}},
-		{"unknown action", "onNoData", map[string]interface{}{"action": "Warn"}},
-		{"zero successes", "requiredSuccesses", int64(0)},
-		{"fractional successes", "requiredSuccesses", 1.5},
-		{"negative interval", "interval", "-1s"},
-		{"zero timeout", "timeout", "0s"},
-		{"invalid timeout", "timeout", "soon"},
-		{"legacy errors", "errorPolicy", map[string]interface{}{"maxAttempts": int64(3)}},
-		{"legacy failure", "failurePolicy", map[string]interface{}{"consecutiveSuccesses": int64(1)}},
-		{"legacy no data", "noDataPolicy", map[string]interface{}{}},
-		{"unknown setting", "onError", map[string]interface{}{"action": "Proceed", "afterr": int64(2)}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			obj := validHealthCheck()
-			checks, _, err := unstructured.NestedSlice(obj.Object, "spec", "checks")
-			require.NoError(t, err)
-			checks[0].(map[string]interface{})[tc.field] = tc.value
-			require.NoError(t, unstructured.SetNestedSlice(obj.Object, checks, "spec", "checks"))
-			_, err = ParseAndValidate(obj)
-			require.Error(t, err)
-		})
-	}
-	obj := validHealthCheck()
-	checks, _, err := unstructured.NestedSlice(obj.Object, "spec", "checks")
-	require.NoError(t, err)
-	require.NoError(t, unstructured.SetNestedSlice(obj.Object, append(checks, checks[0]), "spec", "checks"))
-	_, err = ParseAndValidate(obj)
-	require.ErrorContains(t, err, "duplicate")
-	_, err = ParseAndValidate(nil)
-	require.Error(t, err)
-	cfg, err := ParseAndValidate(validHealthCheck())
-	require.NoError(t, err)
-	require.True(t, cfg.MatchesLabels(map[string]string{"rollout-group": "ingester"}))
-	require.False(t, cfg.MatchesLabels(map[string]string{"rollout-group": "other"}))
 }
 
 func TestDocumentedExample(t *testing.T) {
@@ -141,7 +89,7 @@ func TestDocumentedExample(t *testing.T) {
 	require.NoError(t, err)
 	var object map[string]interface{}
 	require.NoError(t, yaml.Unmarshal(data, &object))
-	cfg, err := ParseAndValidate(&unstructured.Unstructured{Object: object})
+	cfg, err := Parse(&unstructured.Unstructured{Object: object})
 	require.NoError(t, err)
 	require.Equal(t, "rollout-operator-development", cfg.Namespace)
 	require.Equal(t, 10*time.Minute, cfg.Checks[0].BaselineRange)

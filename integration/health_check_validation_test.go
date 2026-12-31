@@ -37,7 +37,7 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 	}}
 	var saved *unstructured.Unstructured
 	require.Eventually(t, func() bool { saved, err = resource.Create(ctx, valid, metav1.CreateOptions{}); return err == nil }, time.Minute, time.Second)
-	_, err = healthcheck.ParseAndValidate(saved)
+	_, err = healthcheck.Parse(saved)
 	require.NoError(t, err)
 	checksOfSize := func(n int) []interface{} {
 		checks := make([]interface{}, n)
@@ -146,13 +146,15 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 					checks[0].(map[string]interface{})[tc.field] = tc.value
 				}
 			}
-			_, parseErr := healthcheck.ParseAndValidate(obj)
-			require.Equal(t, tc.allowed, parseErr == nil, "runtime validation: %v", parseErr)
 			obj.SetName("candidate")
-			_, createErr := resource.Create(ctx, obj, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			created, createErr := resource.Create(ctx, obj, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
 			obj.SetName(saved.GetName())
 			obj.SetResourceVersion(saved.GetResourceVersion())
 			_, updateErr := resource.Update(ctx, obj, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+			if tc.allowed {
+				_, err := healthcheck.Parse(created)
+				require.NoError(t, err, "admitted objects must construct usable runtime values")
+			}
 			for _, err := range []error{createErr, updateErr} {
 				if tc.allowed {
 					require.NoError(t, err)

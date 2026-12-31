@@ -719,8 +719,11 @@ CEL rules, including durations, placeholders, label selectors, URLs, and unique
 check names. The label-key rule uses the CEL format library (Kubernetes 1.32+).
 CEL evaluation cost is bounded by limits of 64 checks, 16 KiB per query,
 256 characters per check name, 8 KiB per URL, and 128 selector labels.
-The Go parser retains equivalent semantic checks and size limits for stored policies, including
-objects admitted under an older schema. Invalid policies must pause a bound rollout.
+The CRD schema and CEL are the validation authority. Install the matching CRD
+before enabling the operator. The Go parser decodes admitted objects, applies
+runtime defaults, and constructs selectors and durations; it does not repeat
+admission rules. Decoding or construction failures remain unusable policies and
+pause bound rollouts rather than returning a partial configuration.
 No watcher RBAC or rollout controller integration is introduced by this option.
 
 When upgrading an installation that used the health-check validating webhook,
