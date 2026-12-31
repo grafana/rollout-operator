@@ -32,14 +32,11 @@ type ConfigProvider interface {
 }
 
 type checkProgress struct {
-	consecutiveFailures  int
-	consecutiveSuccesses int
-	errorAttempts        int
-	noDataAttempts       int
-	lastEvalAt           time.Time
-	lastOutcome          CheckOutcome
-	lastMessage          string
-	lastResult           EvaluationResult
+	consecutive int // Count of consecutive evaluations with lastResult.
+	lastEvalAt  time.Time
+	lastOutcome CheckOutcome
+	lastMessage string
+	lastResult  EvaluationResult
 }
 
 // rolloutLock counts both the holder and waiters so a lock is not removed while
@@ -64,10 +61,6 @@ type Gate struct {
 	misconfigured   map[string]string
 	// progress tracks consecutive pass/fail / retry state per rolloutGroup/config/check.
 	progress map[string]*checkProgress
-
-	// Tracks rollout groups currently reported as misconfigured so the counter and
-	// events are not re-emitted on every reconcile while the binding stays broken.
-	misconfiguredGroups sync.Map
 }
 
 // NewGate creates a health-check gate.
@@ -86,6 +79,27 @@ func NewGate(provider ConfigProvider, evaluator *Evaluator, metrics *Metrics, re
 	}
 }
 
+// Caller holds the rollout lock.
+func (g *Gate) inspectBinding(req Request) (*Config, Decision) {
+	name := strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey])
+	if name == "" {
+		g.clearGroupProgress(requestStateKey(req))
+		return nil, g.finalize(req, Decision{}, false)
+	}
+	if provider, ok := g.provider.(interface{ Ready() bool }); ok && !provider.Ready() {
+		g.clearGroupProgress(requestStateKey(req))
+		return nil, g.finalize(req, Decision{ShouldPause: true, Reason: "health-check observer is not ready", RequeueAfter: time.Second}, true)
+	}
+	cfg, problem := g.boundPolicy(req, name)
+	if problem != "" {
+		return nil, g.pauseMisconfigured(req, problem)
+	}
+	if req.Namespace == "" || req.TargetKind == "" || req.TargetName == "" || req.WorkloadUID == "" || req.RolloutRevision == "" || req.RolloutStep == "" {
+		return nil, g.finalize(req, Decision{ShouldPause: true, Reason: "namespace, kind, name, workload UID, rollout revision, and rollout step are required", RequeueAfter: time.Second}, true)
+	}
+	return cfg, Decision{}
+}
+
 // Evaluate resolves the RolloutHealthCheck annotation on the target workload and evaluates checks.
 // Without an annotation, health checks are optional. Broken explicit bindings
 // pause and emit misconfiguration signals.
@@ -96,25 +110,9 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	if ctx.Err() != nil {
 		return g.interrupted(req)
 	}
-	checkName := strings.TrimSpace(req.TargetAnnotations[config.RolloutHealthCheckAnnotationKey])
-	if checkName == "" {
-		g.clearGroupProgress(stateKey)
-		g.clearMisconfigured(stateKey, req.RolloutGroup)
-		g.setBlocked(requestStateKey(req), req.RolloutGroup, false)
-		return Decision{}
-	}
-
-	if provider, ok := g.provider.(interface{ Ready() bool }); ok && !provider.Ready() {
-		g.clearGroupProgress(stateKey)
-		return g.finalize(req, Decision{ShouldPause: true, Reason: "health-check observer is not ready", RequeueAfter: time.Second}, true)
-	}
-	cfg, problem := g.boundPolicy(req, checkName)
-	if problem != "" {
-		return g.pauseMisconfigured(req, problem)
-	}
-
-	if req.Namespace == "" || req.TargetKind == "" || req.TargetName == "" || req.WorkloadUID == "" || req.RolloutRevision == "" || req.RolloutStep == "" {
-		return g.finalize(req, Decision{ShouldPause: true, Reason: "namespace, kind, name, workload UID, rollout revision, and rollout step are required", RequeueAfter: time.Second}, true)
+	cfg, decision := g.inspectBinding(req)
+	if cfg == nil || decision.ShouldPause {
+		return decision
 	}
 	fingerprint := policyFingerprint(cfg)
 	g.mu.Lock()
@@ -173,7 +171,7 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 		g.clearGroupProgress(stateKey)
 		return g.finalize(req, Decision{ShouldPause: true, Reason: "health-check observer became unavailable during evaluation", RequeueAfter: time.Second}, false)
 	}
-	current, problem := g.boundPolicy(req, checkName)
+	current, problem := g.boundPolicy(req, cfg.Name)
 	if problem != "" {
 		return g.pauseMisconfigured(req, problem+" during evaluation")
 	}
@@ -300,111 +298,64 @@ func (g *Gate) applyPolicies(stateKey, rolloutGroup string, cfg *Config, resp Ev
 	}
 }
 
+// Every result kind uses the same consecutive-result counter. Switching between
+// success, failure, error and no-data resets it, preserving retry policy semantics.
 func (g *Gate) applyCheckPolicy(rolloutGroup, configName string, check Check, ev CheckEvaluation, now time.Time) (CheckOutcome, string) {
 	key := progressKey(rolloutGroup, configName, check.Name)
-
-	switch ev.Result {
-	case ResultSkipped:
-		g.clearProgress(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ev.Result == ResultSkipped {
+		delete(g.progress, key)
 		return OutcomeSkipped, ""
-	case ResultError:
-		return g.applyRetryPolicy(key, check.ErrorPolicy, ResultError, ev.Message, now, "error")
-	case ResultNoData:
-		return g.applyRetryPolicy(key, check.NoDataPolicy, ResultNoData, ev.Message, now, "no-data")
-	case ResultPass, ResultFail:
-		return g.applyFailurePolicy(key, check, ev, now)
+	}
+	switch ev.Result {
+	case ResultPass, ResultFail, ResultError, ResultNoData:
 	default:
 		return OutcomePause, ev.Message
 	}
-}
-
-func (g *Gate) applyRetryPolicy(key string, policy RetryPolicy, result EvaluationResult, message string, now time.Time, kind string) (CheckOutcome, string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	prog := g.progress[key]
-	if prog == nil {
-		prog = &checkProgress{}
-		g.progress[key] = prog
+	p := g.progress[key]
+	if p == nil {
+		p = &checkProgress{}
+		g.progress[key] = p
 	}
-
-	prog.consecutiveSuccesses = 0
-	prog.consecutiveFailures = 0
-	if result == ResultError {
-		prog.noDataAttempts = 0
-	} else {
-		prog.errorAttempts = 0
+	if p.lastResult != ev.Result {
+		p.consecutive = 0
 	}
-	attempts := &prog.errorAttempts
-	if result == ResultNoData {
-		attempts = &prog.noDataAttempts
-	}
-	*attempts++
-
-	prog.lastEvalAt = now
-	prog.lastResult = result
-	msg := message
-	if msg == "" {
-		msg = fmt.Sprintf("%s on health check", kind)
-	}
-
-	if *attempts < policy.MaxAttempts {
-		prog.lastOutcome = OutcomePause
-		prog.lastMessage = fmt.Sprintf("%s (attempt %d/%d)", msg, *attempts, policy.MaxAttempts)
-		return OutcomePause, prog.lastMessage
-	}
-
-	outcome := actionToOutcome(policy.ExhaustedAction)
-	prog.lastOutcome = outcome
-	prog.lastMessage = fmt.Sprintf("%s after %d attempts", msg, *attempts)
-	return outcome, prog.lastMessage
-}
-
-func (g *Gate) applyFailurePolicy(key string, check Check, ev CheckEvaluation, now time.Time) (CheckOutcome, string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	prog := g.progress[key]
-	if prog == nil {
-		prog = &checkProgress{}
-		g.progress[key] = prog
-	}
-
-	// Fresh query results always update counters. reevaluationInterval only gates whether
-	// Evaluate re-queries (via cachedDecision), not whether new results are applied.
-	prog.lastEvalAt = now
-	prog.lastResult = ev.Result
-	prog.errorAttempts = 0
-	prog.noDataAttempts = 0
-	msg := ev.Message
-
-	if ev.Result == ResultPass {
-		prog.consecutiveSuccesses++
-		prog.consecutiveFailures = 0
-		if prog.consecutiveSuccesses >= check.FailurePolicy.ConsecutiveSuccesses {
-			prog.lastOutcome = OutcomePass
-			prog.lastMessage = ""
-			return OutcomePass, ""
+	p.consecutive++
+	p.lastEvalAt, p.lastResult = now, ev.Result
+	p.lastOutcome, p.lastMessage = OutcomePause, ev.Message
+	switch ev.Result {
+	case ResultPass:
+		if p.consecutive >= check.FailurePolicy.ConsecutiveSuccesses {
+			p.lastOutcome, p.lastMessage = OutcomePass, ""
+		} else {
+			p.lastMessage = fmt.Sprintf("check %q needs %d consecutive successes (have %d)", check.Name, check.FailurePolicy.ConsecutiveSuccesses, p.consecutive)
 		}
-		prog.lastOutcome = OutcomePause
-		prog.lastMessage = fmt.Sprintf("check %q needs %d consecutive successes (have %d)", check.Name, check.FailurePolicy.ConsecutiveSuccesses, prog.consecutiveSuccesses)
-		return OutcomePause, prog.lastMessage
+	case ResultFail:
+		if p.lastMessage == "" {
+			p.lastMessage = fmt.Sprintf("check %q failed", check.Name)
+		}
+		if p.consecutive >= check.FailurePolicy.ConsecutiveFailures {
+			p.lastOutcome = actionToOutcome(check.FailurePolicy.ExceededAction)
+		} else {
+			p.lastMessage = fmt.Sprintf("%s (%d/%d consecutive failures)", p.lastMessage, p.consecutive, check.FailurePolicy.ConsecutiveFailures)
+		}
+	case ResultError, ResultNoData:
+		policy, kind := check.ErrorPolicy, "error"
+		if ev.Result == ResultNoData {
+			policy, kind = check.NoDataPolicy, "no-data"
+		}
+		if p.lastMessage == "" {
+			p.lastMessage = kind + " on health check"
+		}
+		if p.consecutive < policy.MaxAttempts {
+			p.lastMessage = fmt.Sprintf("%s (attempt %d/%d)", p.lastMessage, p.consecutive, policy.MaxAttempts)
+		} else {
+			p.lastOutcome = actionToOutcome(policy.ExhaustedAction)
+			p.lastMessage = fmt.Sprintf("%s after %d attempts", p.lastMessage, p.consecutive)
+		}
 	}
-
-	prog.consecutiveFailures++
-	prog.consecutiveSuccesses = 0
-	if msg == "" {
-		msg = fmt.Sprintf("check %q failed", check.Name)
-	}
-	if prog.consecutiveFailures >= check.FailurePolicy.ConsecutiveFailures {
-		outcome := actionToOutcome(check.FailurePolicy.ExceededAction)
-		prog.lastOutcome = outcome
-		prog.lastMessage = msg
-		return outcome, msg
-	}
-	prog.lastOutcome = OutcomePause
-	prog.lastMessage = fmt.Sprintf("%s (%d/%d consecutive failures)", msg, prog.consecutiveFailures, check.FailurePolicy.ConsecutiveFailures)
-	return OutcomePause, prog.lastMessage
+	return p.lastOutcome, p.lastMessage
 }
 
 func (g *Gate) cachedDecision(rolloutGroup string, cfg *Config, now time.Time) (Decision, bool) {
@@ -503,9 +454,8 @@ func (g *Gate) logPolicyOutcome(stateKey, rolloutGroup, policy string, check Che
 		"check", check.Name,
 		"result", ev.Result,
 		"action", outcome,
-		"consecutive_successes", snapshot.consecutiveSuccesses,
+		"consecutive_results", snapshot.consecutive,
 		"required_successes", check.FailurePolicy.ConsecutiveSuccesses,
-		"consecutive_failures", snapshot.consecutiveFailures,
 		"allowed_failures", check.FailurePolicy.ConsecutiveFailures,
 	}
 	if ev.CurrentValue != nil {
@@ -519,9 +469,9 @@ func (g *Gate) logPolicyOutcome(stateKey, rolloutGroup, policy string, check Che
 	}
 	switch ev.Result {
 	case ResultError:
-		keyvals = append(keyvals, "attempt", snapshot.errorAttempts, "max_attempts", check.ErrorPolicy.MaxAttempts)
+		keyvals = append(keyvals, "attempt", snapshot.consecutive, "max_attempts", check.ErrorPolicy.MaxAttempts)
 	case ResultNoData:
-		keyvals = append(keyvals, "attempt", snapshot.noDataAttempts, "max_attempts", check.NoDataPolicy.MaxAttempts)
+		keyvals = append(keyvals, "attempt", snapshot.consecutive, "max_attempts", check.NoDataPolicy.MaxAttempts)
 	}
 	logFn(g.logger).Log(keyvals...)
 }
@@ -535,12 +485,6 @@ func holdInterval(check Check, last EvaluationResult) time.Duration {
 	default:
 		return check.FailurePolicy.ReevaluationInterval
 	}
-}
-
-func (g *Gate) clearProgress(key string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	delete(g.progress, key)
 }
 
 func (g *Gate) clearGroupProgress(rolloutGroup string) {
@@ -561,7 +505,10 @@ func progressKey(rolloutGroup, configName, checkName string) string {
 
 func (g *Gate) reportMisconfigured(req Request, msg string) {
 	level.Error(g.logger).Log("msg", "rollout health check misconfigured", "rollout_group", req.RolloutGroup, "workload_kind", req.TargetKind, "workload", req.TargetName, "detail", msg)
-	_, already := g.misconfiguredGroups.LoadOrStore(requestStateKey(req), struct{}{})
+	g.mu.Lock()
+	_, already := g.misconfigured[requestStateKey(req)]
+	g.misconfigured[requestStateKey(req)] = req.RolloutGroup
+	g.mu.Unlock()
 	if !already {
 		g.event(req.EventTarget, corev1.EventTypeWarning, eventMisconfigured, msg)
 		if g.metrics != nil {
@@ -578,7 +525,6 @@ func (g *Gate) reportMisconfigured(req Request, msg string) {
 }
 
 func (g *Gate) clearMisconfigured(stateKey, rolloutGroup string) {
-	g.misconfiguredGroups.Delete(stateKey)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.misconfigured, stateKey)
@@ -656,17 +602,13 @@ func (g *Gate) event(target runtime.Object, eventType, reason, message string) {
 
 func targetPodsFromCore(pods []*corev1.Pod) TargetPods {
 	names := make([]string, 0, len(pods))
-	zones := make([]string, 0, len(pods))
 	for _, p := range pods {
 		if p == nil || p.Name == "" {
 			continue
 		}
 		names = append(names, p.Name)
-		if z := p.Labels["name"]; z != "" {
-			zones = append(zones, z)
-		}
 	}
-	return TargetPods{Names: names, Zones: uniqueNonEmpty(zones)}
+	return TargetPods{Names: names}
 }
 
 // Forget releases cached progress when a rollout completes or its workload is deleted.

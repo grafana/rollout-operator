@@ -86,12 +86,12 @@ func TestEvaluator_PassFailNoDataError(t *testing.T) {
 			Config:        baseCfg,
 			Namespace:     "ns",
 			RolloutGroup:  "ingester",
-			CandidatePods: TargetPods{Names: []string{"ingester-zone-a-0"}, Zones: []string{"ingester-zone-a"}},
-			StablePods:    TargetPods{Names: []string{"ingester-zone-b-0"}, Zones: []string{"ingester-zone-b"}},
+			CandidatePods: TargetPods{Names: []string{"ingester-zone-a-0"}},
+			StablePods:    TargetPods{Names: []string{"ingester-zone-b-0"}},
 			Now:           time.Now(),
 			BaselineTime:  time.Now().Add(-time.Hour),
 		})
-		require.Equal(t, ResultPass, resp.Results["errors"])
+		require.Equal(t, ResultPass, resp.Checks[0].Result)
 		require.Len(t, q.calls, 3)
 		require.True(t, strings.Contains(q.calls[0], `pod=~"ingester-zone-a-0"`))
 		require.NotContains(t, q.calls[0], `name=~`)
@@ -110,7 +110,7 @@ func TestEvaluator_PassFailNoDataError(t *testing.T) {
 		}}
 		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
 		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: baseCfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultFail, resp.Results["errors"])
+		require.Equal(t, ResultFail, resp.Checks[0].Result)
 	})
 
 	t.Run("no data", func(t *testing.T) {
@@ -119,7 +119,7 @@ func TestEvaluator_PassFailNoDataError(t *testing.T) {
 		}}
 		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
 		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: baseCfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultNoData, resp.Results["errors"])
+		require.Equal(t, ResultNoData, resp.Checks[0].Result)
 	})
 
 	t.Run("error", func(t *testing.T) {
@@ -129,7 +129,7 @@ func TestEvaluator_PassFailNoDataError(t *testing.T) {
 		var logs bytes.Buffer
 		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewLogfmtLogger(&logs))
 		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: baseCfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultError, resp.Results["errors"])
+		require.Equal(t, ResultError, resp.Checks[0].Result)
 		require.Contains(t, logs.String(), "msg=\"prometheus query failed\"")
 		require.Contains(t, logs.String(), "query_type=current")
 		require.Contains(t, logs.String(), "err=boom")
@@ -143,7 +143,7 @@ func TestEvaluator_PassFailNoDataError(t *testing.T) {
 		q := &fakeQuerier{}
 		e := NewEvaluator(func(string) (Querier, error) { return q, nil }, nil, log.NewNopLogger())
 		resp := e.Evaluate(context.Background(), EvaluateRequest{CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Config: &cfg, Namespace: "ns", RolloutGroup: "ingester", Now: time.Now()})
-		require.Equal(t, ResultSkipped, resp.Results["errors"])
+		require.Equal(t, ResultSkipped, resp.Checks[0].Result)
 		require.Empty(t, q.calls)
 	})
 }
@@ -152,6 +152,5 @@ func TestBuildTargetMatchers(t *testing.T) {
 	require.Equal(t, `namespace="ns",pod=~"a^"`, buildTargetMatchers("ns", TargetPods{}))
 	require.Equal(t, `namespace="ns",pod=~"a-0|b-1"`, buildTargetMatchers("ns", TargetPods{
 		Names: []string{"a-0", "b-1"},
-		Zones: []string{"a", "b"},
 	}))
 }

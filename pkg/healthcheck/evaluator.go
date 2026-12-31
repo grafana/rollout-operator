@@ -60,9 +60,7 @@ func NewEvaluator(factory QuerierFactory, metrics *Metrics, logger log.Logger) *
 // Evaluate runs all enabled checks and returns raw results. Policy mapping and retries across
 // reconciles are handled by Gate so evaluation does not block the controller on sleep.
 func (e *Evaluator) Evaluate(ctx context.Context, req EvaluateRequest) EvaluateResponse {
-	resp := EvaluateResponse{
-		Results: map[string]EvaluationResult{},
-	}
+	resp := EvaluateResponse{}
 	if req.Config == nil {
 		return resp
 	}
@@ -104,14 +102,14 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvaluateRequest) EvaluateR
 		if check.Disabled {
 			ev := CheckEvaluation{Name: check.Name, Result: ResultSkipped}
 			resp.Checks = append(resp.Checks, ev)
-			resp.Results[check.Name] = ResultSkipped
+
 			e.observeEvaluation(req.RolloutGroup, check.Name, string(ResultSkipped))
 			continue
 		}
 
 		ev := e.evaluateCheck(ctx, querier, check, candidateMatchers, stableMatchers, req)
 		resp.Checks = append(resp.Checks, ev)
-		resp.Results[check.Name] = ev.Result
+
 		e.observeEvaluation(req.RolloutGroup, check.Name, string(ev.Result))
 	}
 
@@ -301,22 +299,6 @@ func joinRegex(values []string) string {
 		parts = append(parts, regexp.QuoteMeta(v))
 	}
 	return strings.Join(parts, "|")
-}
-
-func uniqueNonEmpty(values []string) []string {
-	seen := map[string]struct{}{}
-	out := make([]string, 0, len(values))
-	for _, v := range values {
-		if v == "" {
-			continue
-		}
-		if _, ok := seen[v]; ok {
-			continue
-		}
-		seen[v] = struct{}{}
-		out = append(out, v)
-	}
-	return out
 }
 
 func actionToOutcome(action FailureAction) CheckOutcome {

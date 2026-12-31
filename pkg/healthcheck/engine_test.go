@@ -202,7 +202,7 @@ func TestPrometheusHTTPQueries(t *testing.T) {
 	c := testCheck()
 	e := NewEvaluator(nil, nil, log.NewNopLogger())
 	resp := e.Evaluate(context.Background(), EvaluateRequest{Config: &Config{PrometheusURL: server.URL, Checks: []Check{c}}, Namespace: "ns", CandidatePods: TargetPods{Names: []string{"candidate"}}, StablePods: TargetPods{Names: []string{"stable"}}, BaselineTime: time.Unix(1000, 0), Now: time.Unix(2000, 0)})
-	require.Equal(t, ResultPass, resp.Results[c.Name])
+	require.Equal(t, ResultPass, resp.Checks[0].Result)
 	require.Equal(t, []string{"2000", "1000", "2000"}, times)
 	require.Contains(t, queries[0], `pod=~"candidate"`)
 	require.Contains(t, queries[1], `pod=~"stable"`)

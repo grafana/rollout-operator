@@ -221,7 +221,7 @@ func TestGate_LogsPolicyOutcomeWithoutQueries(t *testing.T) {
 	require.Contains(t, output, "action=pause")
 	require.Contains(t, output, "current_value=5")
 	require.Contains(t, output, "baseline_value=0.1")
-	require.Contains(t, output, "consecutive_failures=1")
+	require.Contains(t, output, "consecutive_results=1")
 	require.False(t, strings.Contains(output, check.Query))
 	require.False(t, strings.Contains(output, check.SuccessQuery))
 }
@@ -355,5 +355,27 @@ func requestForStatefulSet(sts *appsv1.StatefulSet) Request {
 		TargetLabels:      sts.Labels,
 		TargetAnnotations: sts.Annotations,
 		EventTarget:       sts,
+	}
+}
+
+// A change of result kind starts a fresh streak; failures must not accumulate
+// through errors, nor query errors through no-data responses.
+func TestPolicyResultStreaks(t *testing.T) {
+	g := NewGate(nil, nil, nil, nil, log.NewNopLogger())
+	check := Check{Name: "check", ErrorPolicy: RetryPolicy{MaxAttempts: 2, ExhaustedAction: ActionWarn}, NoDataPolicy: RetryPolicy{MaxAttempts: 2, ExhaustedAction: ActionDisabled}, FailurePolicy: FailurePolicy{ConsecutiveSuccesses: 2, ConsecutiveFailures: 2, ExceededAction: ActionWarn}}
+	for i, tc := range []struct {
+		result  EvaluationResult
+		outcome CheckOutcome
+	}{
+		{ResultPass, OutcomePause}, {ResultFail, OutcomePause},
+		{ResultPass, OutcomePause}, {ResultPass, OutcomePass},
+		{ResultError, OutcomePause}, {ResultNoData, OutcomePause},
+		{ResultError, OutcomePause}, {ResultError, OutcomeWarn},
+		{ResultNoData, OutcomePause}, {ResultNoData, OutcomeSkipped},
+		{ResultFail, OutcomePause}, {ResultFail, OutcomeWarn},
+		{ResultSkipped, OutcomeSkipped}, {ResultFail, OutcomePause},
+	} {
+		outcome, _ := g.applyCheckPolicy("workload", "policy", check, CheckEvaluation{Result: tc.result}, time.Unix(int64(i), 0))
+		require.Equal(t, tc.outcome, outcome, "evaluation %d", i)
 	}
 }
