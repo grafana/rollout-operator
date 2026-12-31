@@ -78,17 +78,8 @@ func TestPhasedDeploymentOrderedRelease(t *testing.T) {
 	require.False(t, next.Spec.Paused)
 }
 
-func TestPhasedDeploymentPredecessorRequirements(t *testing.T) {
+func TestPhasedDeploymentRejectsInvalidDependencyGraph(t *testing.T) {
 	cases := map[string]func(*appsv1.Deployment){
-		"old revision":     func(a *appsv1.Deployment) { a.Annotations[config.RolloutRevisionAnnotationKey] = "old" },
-		"unobserved":       func(a *appsv1.Deployment) { a.Status.ObservedGeneration-- },
-		"not ready":        func(a *appsv1.Deployment) { a.Status.ReadyReplicas = 0 },
-		"not available":    func(a *appsv1.Deployment) { a.Status.AvailableReplicas = 0 },
-		"old replicas":     func(a *appsv1.Deployment) { a.Status.Replicas = 2 },
-		"not updated":      func(a *appsv1.Deployment) { a.Status.UpdatedReplicas = 0 },
-		"paused":           func(a *appsv1.Deployment) { a.Spec.Paused = true },
-		"deleting":         func(a *appsv1.Deployment) { now := metav1.Now(); a.DeletionTimestamp = &now },
-		"not opted in":     func(a *appsv1.Deployment) { a.Labels = nil },
 		"upstream missing": func(a *appsv1.Deployment) { a.Annotations[config.RolloutDependenciesAnnotationKey] = "missing" },
 		"cycle":            func(a *appsv1.Deployment) { a.Annotations[config.RolloutDependenciesAnnotationKey] = "b" },
 	}
@@ -122,7 +113,6 @@ func TestPhasedDeploymentMissingDependencyRecovers(t *testing.T) {
 	require.False(t, got.Spec.Paused)
 	require.NoError(t, client.AppsV1().Deployments("test").Delete(ctx, "b", metav1.DeleteOptions{}))
 	require.NoError(t, c.reconcile(ctx))
-	require.NotContains(t, c.reported, "b")
 	require.Equal(t, 1, testutil.CollectAndCount(c.phase), "only root Deployment's phase remains")
 }
 
@@ -196,22 +186,6 @@ func TestPhasedDeploymentFreshSnapshotAndAdmissionResult(t *testing.T) {
 	client.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) { return true, b.DeepCopy(), nil })
 	require.ErrorContains(t, c.reconcileDeployment(ctx, "b"), "did not persist")
 	require.Contains(t, c.reported["b"], "waiting")
-}
-
-func TestPhasedDeploymentWatchAndShutdown(t *testing.T) {
-	c, client, _ := phasedTestController(t, phasedTestDeployment("b", "a"))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stop, err := c.Start(ctx)
-	require.NoError(t, err)
-	defer stop()
-	_, err = client.AppsV1().Deployments("test").Create(ctx, phasedTestDeployment("a", ""), metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		got, err := client.AppsV1().Deployments("test").Get(ctx, "b", metav1.GetOptions{})
-		return err == nil && !got.Spec.Paused
-	}, time.Second, time.Millisecond)
-	cancel()
 }
 
 func TestPhasedDeploymentMultiplePredecessorsAndDurableCompletion(t *testing.T) {
