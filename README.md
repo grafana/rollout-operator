@@ -716,8 +716,7 @@ The Jsonnet library installs the CRD when
 `_config.rollout_health_check_enabled: true`; webhooks need not be enabled.
 The API server validates CREATE and UPDATE in every namespace using schema and
 CEL rules, including durations, placeholders, label selectors, URLs, and unique
-check names. The label-key rule uses the CEL format library (Kubernetes 1.32+).
-CEL evaluation cost is bounded by limits of 64 checks, 16 KiB per query,
+check names. CEL evaluation cost is bounded by limits of 64 checks, 16 KiB per query,
 256 characters per check name, 8 KiB per URL, and 128 selector labels.
 The CRD schema and CEL are the validation authority. Install the matching CRD
 before enabling the operator. The Go parser decodes admitted objects, applies

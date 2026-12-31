@@ -175,7 +175,7 @@ spec:
                         rule: self.contains('${targetMatchers}') && self.contains('${range}')
                       - message: unknown query placeholder
                         rule: '!self.replace(''${targetMatchers}'', ''#}'').replace(''${range}'',
-                          ''#}'').matches(r''\$\{[^}]*\}'')'
+                          ''#}'').matches(r''\$\{'')'
                     requiredSuccesses:
                       default: 1
                       description: Consecutive successful measurements needed to proceed.
@@ -195,7 +195,7 @@ spec:
                         rule: self.contains('${current}') && self.contains('${baseline}')
                       - message: unknown query placeholder
                         rule: '!self.replace(''${current}'', ''#}'').replace(''${baseline}'',
-                          ''#}'').matches(r''\$\{[^}]*\}'')'
+                          ''#}'').matches(r''\$\{'')'
                     timeout:
                       default: 10s
                       description: Total time budget for one check, including current,
@@ -225,6 +225,8 @@ spec:
                 x-kubernetes-validations:
                 - message: prometheusURL must not exceed 8 KiB
                   rule: size(bytes(self)) <= 8192
+                - message: prometheusURL must not contain credentials
+                  rule: '!self.trim().matches(r''^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@'')'
                 - message: prometheusURL must be an http or https URL with a host
                   rule: isURL(self.trim()) && url(self.trim()).getScheme() in ['http',
                     'https'] && url(self.trim()).getHostname() != ''
@@ -242,7 +244,9 @@ spec:
                     type: object
                     x-kubernetes-validations:
                     - message: selector keys must be valid Kubernetes label keys
-                      rule: self.all(key, !format.qualifiedName().validate(key).hasValue())
+                      rule: 'self.all(key, key.matches(r''^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$'')
+                        && size(key.split(''/'')[size(key.split(''/'')) - 1]) <= 63 && (!key.contains(''/'')
+                        || size(key.split(''/'')[0]) <= 253))'
                 required:
                 - matchLabels
                 type: object

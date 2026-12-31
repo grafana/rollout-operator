@@ -31,7 +31,7 @@ spec:
                       minProperties: 1
                       maxProperties: 128
                       x-kubernetes-validations:
-                        - rule: "self.all(key, !format.qualifiedName().validate(key).hasValue())"
+                        - rule: "self.all(key, key.matches(r'^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$') && size(key.split('/')[size(key.split('/')) - 1]) <= 63 && (!key.contains('/') || size(key.split('/')[0]) <= 253))"
                           message: selector keys must be valid Kubernetes label keys
                       additionalProperties:
                         type: string
@@ -45,6 +45,8 @@ spec:
                   x-kubernetes-validations:
                     - rule: "size(bytes(self)) <= 8192"
                       message: prometheusURL must not exceed 8 KiB
+                    - rule: "!self.trim().matches(r'^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@')"
+                      message: prometheusURL must not contain credentials
                     - rule: "isURL(self.trim()) && url(self.trim()).getScheme() in ['http', 'https'] && url(self.trim()).getHostname() != ''"
                       message: prometheusURL must be an http or https URL with a host
                 checks:
@@ -152,7 +154,7 @@ spec:
                           # Keep a closing delimiter when masking known tokens so
                           # nested unknown placeholders cannot disappear during replacement.
                           - rule: >-
-                              !self.replace('${targetMatchers}', '#}').replace('${range}', '#}').matches(r'\$\{[^}]*\}')
+                              !self.replace('${targetMatchers}', '#}').replace('${range}', '#}').matches(r'\$\{')
                             message: unknown query placeholder
                       successQuery:
                         type: string
@@ -168,7 +170,7 @@ spec:
                           # Keep a closing delimiter when masking known tokens so
                           # nested unknown placeholders cannot disappear during replacement.
                           - rule: >-
-                              !self.replace('${current}', '#}').replace('${baseline}', '#}').matches(r'\$\{[^}]*\}')
+                              !self.replace('${current}', '#}').replace('${baseline}', '#}').matches(r'\$\{')
                             message: unknown query placeholder
   scope: Namespaced
   names:

@@ -106,6 +106,9 @@ func Parse(obj *unstructured.Unstructured) (*Config, error) {
 		return nil, errors.New("health-check spec is unavailable")
 	}
 	cfg.PrometheusURL = strings.TrimSpace(spec.PrometheusURL)
+	if len(spec.Selector.MatchLabels) == 0 && len(spec.Selector.MatchExpressions) == 0 {
+		return nil, errors.New("health-check selector must not be empty")
+	}
 	cfg.Selector, err = metav1.LabelSelectorAsSelector(&spec.Selector)
 	if err != nil {
 		return nil, fmt.Errorf("construct health-check selector: %w", err)
@@ -140,18 +143,27 @@ type checkSpec struct {
 	OnNoData          *resultPolicySpec `json:"onNoData"`
 }
 
-func parseResultPolicy(s *resultPolicySpec) ResultPolicy {
+func parseResultPolicy(s *resultPolicySpec) (ResultPolicy, error) {
 	if s == nil {
-		return ResultPolicy{Action: ActionPause}
+		return ResultPolicy{Action: ActionPause}, nil
 	}
-	policy := ResultPolicy{Action: s.Action}
-	if s.Action == ActionProceed {
-		policy.After = 1
+	switch s.Action {
+	case ActionPause:
+		if s.After != nil {
+			return ResultPolicy{}, errors.New("after is only valid with Proceed")
+		}
+		return ResultPolicy{Action: ActionPause}, nil
+	case ActionProceed:
+		policy := ResultPolicy{Action: ActionProceed, After: 1}
+		if s.After != nil {
+			policy.After = *s.After
+		}
+		if policy.After < 1 {
+			return ResultPolicy{}, errors.New("after must be at least 1")
+		}
+		return policy, nil
 	}
-	if s.After != nil {
-		policy.After = *s.After
-	}
-	return policy
+	return ResultPolicy{}, fmt.Errorf("unknown action %q", s.Action)
 }
 
 func (s checkSpec) parse(index int) (Check, error) {
@@ -177,11 +189,23 @@ func (s checkSpec) parse(index int) (Check, error) {
 		if err != nil {
 			return Check{}, fmt.Errorf("checks[%d].%s: %w", index, field.name, err)
 		}
+		if duration <= 0 {
+			return Check{}, fmt.Errorf("checks[%d].%s: must be positive", index, field.name)
+		}
 		*field.target = duration
 	}
 	if s.RequiredSuccesses != nil {
+		if *s.RequiredSuccesses < 1 {
+			return Check{}, fmt.Errorf("checks[%d].requiredSuccesses: must be at least 1", index)
+		}
 		c.RequiredSuccesses = *s.RequiredSuccesses
 	}
-	c.OnError, c.OnNoData = parseResultPolicy(s.OnError), parseResultPolicy(s.OnNoData)
+	var err error
+	if c.OnError, err = parseResultPolicy(s.OnError); err != nil {
+		return Check{}, fmt.Errorf("checks[%d].onError: %w", index, err)
+	}
+	if c.OnNoData, err = parseResultPolicy(s.OnNoData); err != nil {
+		return Check{}, fmt.Errorf("checks[%d].onNoData: %w", index, err)
+	}
 	return c, nil
 }

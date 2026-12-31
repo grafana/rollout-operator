@@ -72,6 +72,12 @@ func TestParseUnusableConfiguration(t *testing.T) {
 	}{
 		{"decode", "checks", "not an array"},
 		{"duration", "checks", []interface{}{map[string]interface{}{"name": "check", "timeout": "tomorrow"}}},
+		{"empty selector", "selector", map[string]interface{}{"matchLabels": map[string]interface{}{}}},
+		{"zero successes", "checks", []interface{}{map[string]interface{}{"name": "check", "requiredSuccesses": int64(0)}}},
+		{"zero timeout", "checks", []interface{}{map[string]interface{}{"name": "check", "timeout": "0s"}}},
+		{"proceed after zero", "checks", []interface{}{map[string]interface{}{"name": "check", "onError": map[string]interface{}{"action": "Proceed", "after": int64(0)}}}},
+		{"pause with after", "checks", []interface{}{map[string]interface{}{"name": "check", "onNoData": map[string]interface{}{"action": "Pause", "after": int64(2)}}}},
+		{"unknown action", "checks", []interface{}{map[string]interface{}{"name": "check", "onError": map[string]interface{}{"action": "Warn"}}}},
 		{"selector", "selector", map[string]interface{}{"matchLabels": map[string]interface{}{"bad key": "value"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
