@@ -112,7 +112,7 @@ func TestPhasedAdmissionReapplicationAndCompletion(t *testing.T) {
 
 func TestPhasedAdmissionNewRevisionAndDependencyChanges(t *testing.T) {
 	complete := completePhased(t, applyPhased(t, phasedZone("zone-b", "zone-a"), nil, "gitops", phasedTestNow))
-	for _, change := range []string{"new revision", "rollback", "dependencies", "scale", "reorder"} {
+	for _, change := range []string{"new revision", "rollback", "dependencies", "scale", "whitespace"} {
 		t.Run(change, func(t *testing.T) {
 			next := complete.DeepCopy()
 			switch change {
@@ -122,15 +122,15 @@ func TestPhasedAdmissionNewRevisionAndDependencyChanges(t *testing.T) {
 			case "rollback":
 				next.Annotations[config.RolloutRevisionAnnotationKey] = "rollback-attempt-4"
 			case "dependencies":
-				next.Annotations[config.RolloutDependenciesAnnotationKey] = "zone-a,zone-d"
+				next.Annotations[config.RolloutDependenciesAnnotationKey] = "zone-d"
 			case "scale":
 				n := int32(10)
 				next.Spec.Replicas = &n
-			case "reorder":
-				next.Annotations[config.RolloutDependenciesAnnotationKey] = " zone-a,zone-a "
+			case "whitespace":
+				next.Annotations[config.RolloutDependenciesAnnotationKey] = " zone-a "
 			}
 			result := applyPhased(t, next, complete, "gitops", phasedTestNow)
-			newGate := change != "scale" && change != "reorder"
+			newGate := change != "scale" && change != "whitespace"
 			require.Equal(t, newGate, result.Spec.Paused)
 			if newGate {
 				require.NotEqual(t, complete.Annotations[config.RolloutDependencyGateAnnotationKey], result.Annotations[config.RolloutDependencyGateAnnotationKey])
@@ -196,7 +196,7 @@ func TestPhasedAdmissionBypassExpiryPreservesApprovedIdentity(t *testing.T) {
 			case "new revision":
 				candidate.Annotations[config.RolloutRevisionAnnotationKey] = "release-3"
 			case "new dependencies":
-				candidate.Annotations[config.RolloutDependenciesAnnotationKey] = "zone-a,zone-d"
+				candidate.Annotations[config.RolloutDependenciesAnnotationKey] = "zone-d"
 			case "new revision before expiry":
 				candidate.Annotations[config.RolloutRevisionAnnotationKey] = "release-3"
 				now = phasedTestNow.Add(30 * time.Second)

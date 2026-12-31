@@ -88,7 +88,7 @@ func admitPhasedDeployment(review admissionv1.AdmissionReview, controllerUsernam
 	if phased.IsOptedIn(dep) && phased.IsOptedIn(old) && phased.Revision(dep) == phased.Revision(old) && !equality.Semantic.DeepEqual(dep.Spec.Template, old.Spec.Template) {
 		return deny(fmt.Errorf("pod template changes require a new %s, including rollback", config.RolloutRevisionAnnotationKey))
 	}
-	deps, err := phased.Dependencies(dep)
+	deps, err := phased.Predecessor(dep)
 	if err != nil && phased.IsOptedIn(dep) {
 		return deny(err)
 	}
@@ -101,7 +101,7 @@ func admitPhasedDeployment(review admissionv1.AdmissionReview, controllerUsernam
 		hadPaused = old.Annotations[config.RolloutHadPausedAnnotationKey] == "true"
 	}
 	oldHeld := phased.IsOptedIn(old) && oldGate != "" && oldPhase == config.RolloutDependencyPhaseWaiting
-	if !phased.IsOptedIn(dep) || len(deps) == 0 {
+	if !phased.IsOptedIn(dep) || deps == "" {
 		// Remove state on opt-out or when a Deployment becomes a first zone. Only
 		// release a pause actually imposed by our old gate, preserving manual pause.
 		if oldHeld {

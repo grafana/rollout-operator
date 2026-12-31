@@ -18,14 +18,14 @@ func zone(name, deps string) *appsv1.Deployment {
 func TestDependencyContract(t *testing.T) {
 	for _, tc := range []struct {
 		raw     string
-		want    []string
+		want    string
 		invalid bool
 	}{
-		{"", nil, false}, {"  ", nil, false}, {"zone-a", []string{"zone-a"}, false}, {"zone-b, zone-a,zone-b", []string{"zone-a", "zone-b"}, false},
-		{"zone-a,", nil, true}, {",", nil, true}, {"other/zone-a", nil, true}, {"UPPER", nil, true}, {"zone-c", nil, true},
+		{"", "", false}, {"  ", "", false}, {" zone-a ", "zone-a", false}, {"zone-b,zone-a", "", true}, {"zone-a,zone-a", "", true},
+		{"zone-a,", "", true}, {",", "", true}, {"other/zone-a", "", true}, {"UPPER", "", true}, {"zone-c", "", true},
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
-			got, err := Dependencies(zone("zone-c", tc.raw))
+			got, err := Predecessor(zone("zone-c", tc.raw))
 			if tc.invalid {
 				require.Error(t, err)
 			} else {
@@ -41,12 +41,14 @@ func TestDependencyContract(t *testing.T) {
 	require.NoError(t, ValidateContract(d), "unannotated workloads remain outside the contract")
 }
 
-func TestZoneDependencyGraph(t *testing.T) {
-	for _, scenario := range []string{"chain", "diamond", "cycle", "upstream cycle", "missing", "not opted in", "different namespace", "invalid upstream"} {
+func TestZoneChain(t *testing.T) {
+	for _, scenario := range []string{"chain", "fork", "diamond", "cycle", "upstream cycle", "missing", "not opted in", "different namespace", "invalid upstream"} {
 		t.Run(scenario, func(t *testing.T) {
 			a, b, c := zone("zone-a", ""), zone("zone-b", "zone-a"), zone("zone-c", "zone-b")
 			graph := map[string]*appsv1.Deployment{a.Name: a, b.Name: b, c.Name: c}
 			switch scenario {
+			case "fork":
+				graph["zone-d"] = zone("zone-d", "zone-a")
 			case "diamond":
 				c.Annotations[config.RolloutDependenciesAnnotationKey] = "zone-a,zone-b"
 			case "cycle":
@@ -62,8 +64,8 @@ func TestZoneDependencyGraph(t *testing.T) {
 			case "invalid upstream":
 				a.Annotations[config.RolloutRevisionAnnotationKey] = ""
 			}
-			err := ValidateDependencies(c, graph)
-			if scenario == "chain" || scenario == "diamond" {
+			err := ValidateChain(c, graph)
+			if scenario == "chain" {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
@@ -73,10 +75,10 @@ func TestZoneDependencyGraph(t *testing.T) {
 }
 
 func TestGateIdentity(t *testing.T) {
-	original := zone("zone-c", "zone-a,zone-b")
+	original := zone("zone-c", "zone-b")
 	id, err := GateID(original)
 	require.NoError(t, err)
-	for _, change := range []string{"scale", "dependency order", "template", "revision", "dependencies"} {
+	for _, change := range []string{"scale", "whitespace", "template", "revision", "dependencies"} {
 		t.Run(change, func(t *testing.T) {
 			next := original.DeepCopy()
 			switch change {
@@ -84,8 +86,8 @@ func TestGateIdentity(t *testing.T) {
 				n := int32(10)
 				next.Spec.Replicas = &n
 				next.Generation++
-			case "dependency order":
-				next.Annotations[config.RolloutDependenciesAnnotationKey] = "zone-b,zone-a,zone-b"
+			case "whitespace":
+				next.Annotations[config.RolloutDependenciesAnnotationKey] = " zone-b "
 			case "template":
 				next.Spec.Template.Annotations = map[string]string{"restart": "now"}
 			case "revision":
@@ -95,7 +97,7 @@ func TestGateIdentity(t *testing.T) {
 			}
 			got, err := GateID(next)
 			require.NoError(t, err)
-			if change == "scale" || change == "dependency order" {
+			if change == "scale" || change == "whitespace" {
 				require.Equal(t, id, got)
 			} else {
 				require.NotEqual(t, id, got)

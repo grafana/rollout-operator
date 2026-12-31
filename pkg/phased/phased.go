@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -20,34 +19,23 @@ func IsOptedIn(d *appsv1.Deployment) bool {
 	return d != nil && d.Labels[config.RolloutPhasedLabelKey] == config.RolloutPhasedLabelValue
 }
 
-// Dependencies returns sorted, deduplicated names of predecessor Deployments.
-// An empty annotation identifies a first zone. Malformed nonempty lists fail
-// validation rather than accidentally turning a dependent zone into a first zone.
-func Dependencies(d *appsv1.Deployment) ([]string, error) {
+// Predecessor returns the single preceding Deployment in the same namespace.
+// An empty annotation identifies the first zone; lists and self-links are invalid.
+func Predecessor(d *appsv1.Deployment) (string, error) {
 	if d == nil {
-		return nil, nil
+		return "", nil
 	}
-	raw := strings.TrimSpace(d.Annotations[config.RolloutDependenciesAnnotationKey])
-	if raw == "" {
-		return nil, nil
+	name := strings.TrimSpace(d.Annotations[config.RolloutDependenciesAnnotationKey])
+	if name == "" {
+		return "", nil
 	}
-	seen := map[string]bool{}
-	var names []string
-	for _, item := range strings.Split(raw, ",") {
-		name := strings.TrimSpace(item)
-		if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
-			return nil, fmt.Errorf("invalid Deployment dependency %q: %s", name, strings.Join(problems, "; "))
-		}
-		if name == d.Name {
-			return nil, fmt.Errorf("deployment %s cannot depend on itself", name)
-		}
-		if !seen[name] {
-			seen[name] = true
-			names = append(names, name)
-		}
+	if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
+		return "", fmt.Errorf("invalid Deployment predecessor %q: %s", name, strings.Join(problems, "; "))
 	}
-	sort.Strings(names)
-	return names, nil
+	if name == d.Name {
+		return "", fmt.Errorf("deployment %s cannot depend on itself", name)
+	}
+	return name, nil
 }
 
 func Revision(d *appsv1.Deployment) string {
@@ -58,7 +46,7 @@ func Revision(d *appsv1.Deployment) string {
 }
 
 // ValidateContract is local validation only. Missing predecessors and cycles
-// require a namespace snapshot and are checked separately by ValidateDependencies.
+// require a namespace snapshot and are checked separately by ValidateChain.
 func ValidateContract(d *appsv1.Deployment) error {
 	if !IsOptedIn(d) {
 		return nil
@@ -66,7 +54,7 @@ func ValidateContract(d *appsv1.Deployment) error {
 	if Revision(d) == "" {
 		return fmt.Errorf("%s is required on every phased Deployment, including the first zone", config.RolloutRevisionAnnotationKey)
 	}
-	if _, err := Dependencies(d); err != nil {
+	if _, err := Predecessor(d); err != nil {
 		return err
 	}
 	_, _, err := BypassUntil(d)
@@ -93,7 +81,7 @@ func BypassActive(d *appsv1.Deployment, now time.Time) bool {
 	return err == nil && present && now.Before(until)
 }
 
-// GateID binds completion to the revision, pod template and dependency set.
+// GateID binds completion to the revision, pod template and predecessor.
 // Replicas are intentionally excluded. State belongs to the Deployment object:
 // CREATE must never inherit caller-supplied completion from an earlier object.
 func GateID(d *appsv1.Deployment) (string, error) {
@@ -103,7 +91,7 @@ func GateID(d *appsv1.Deployment) (string, error) {
 	if !IsOptedIn(d) {
 		return "", nil
 	}
-	deps, err := Dependencies(d)
+	deps, err := Predecessor(d)
 	if err != nil {
 		return "", err
 	}
@@ -114,51 +102,49 @@ func GateID(d *appsv1.Deployment) (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
-// ValidateDependencies checks all reachable predecessor links, including cycles
-// upstream of start. A missing or nonparticipating predecessor is an error, not
-// evidence that a gate has passed. The caller supplies one namespace snapshot;
-// admission itself does not query the API or require creation order.
-func ValidateDependencies(start *appsv1.Deployment, deployments map[string]*appsv1.Deployment) error {
+// ValidateChain walks the single predecessor chain. Missing workloads, cycles,
+// namespace changes and nonparticipating predecessors fail closed.
+func ValidateChain(start *appsv1.Deployment, deployments map[string]*appsv1.Deployment) error {
 	if start == nil {
 		return fmt.Errorf("starting Deployment is required")
 	}
-	visiting, done := map[string]bool{}, map[string]bool{}
-	var walk func(*appsv1.Deployment) error
-	walk = func(d *appsv1.Deployment) error {
-		if d.Namespace != start.Namespace {
-			return fmt.Errorf("dependency %s must be in namespace %s", d.Name, start.Namespace)
+	seen := map[string]bool{}
+	for d := start; ; {
+		if d.Namespace != start.Namespace || !IsOptedIn(d) {
+			return fmt.Errorf("dependency %s must participate in namespace %s", d.Name, start.Namespace)
 		}
-		if !IsOptedIn(d) {
-			return fmt.Errorf("dependency %s is not opted into phased rollouts", d.Name)
-		}
-		if visiting[d.Name] {
+		if seen[d.Name] {
 			return fmt.Errorf("deployment dependency cycle at %s", d.Name)
 		}
-		if done[d.Name] {
-			return nil
+		seen[d.Name] = true
+		successor := ""
+		for _, other := range deployments {
+			if !IsOptedIn(other) || other.Namespace != start.Namespace {
+				continue
+			}
+			previous, err := Predecessor(other)
+			if err == nil && previous == d.Name {
+				if successor != "" && successor != other.Name {
+					return fmt.Errorf("deployment chain forks after %s", d.Name)
+				}
+				successor = other.Name
+			}
 		}
 		if err := ValidateContract(d); err != nil {
 			return fmt.Errorf("deployment %s: %w", d.Name, err)
 		}
-		visiting[d.Name] = true
-		deps, _ := Dependencies(d)
-		for _, name := range deps {
-			next := deployments[name]
-			if name == start.Name {
-				next = start
-			}
-			if next == nil || next.Name != name {
-				return fmt.Errorf("missing Deployment dependency %s", name)
-			}
-			if err := walk(next); err != nil {
-				return err
-			}
+		name, _ := Predecessor(d)
+		if name == "" {
+			return nil
 		}
-		delete(visiting, d.Name)
-		done[d.Name] = true
-		return nil
+		d = deployments[name]
+		if name == start.Name {
+			d = start
+		}
+		if d == nil || d.Name != name {
+			return fmt.Errorf("missing Deployment dependency %s", name)
+		}
 	}
-	return walk(start)
 }
 
 // IsFullyRolledOut requires observed, updated, ready and available replicas with
