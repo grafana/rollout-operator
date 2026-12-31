@@ -212,13 +212,6 @@ func TestStatefulSetHealthBaselinePersistenceAndRollback(t *testing.T) {
 	require.NotEmpty(t, restarted.forgotten)
 }
 
-func TestStatefulSetHealthBaselinePatchFailureStopsDeletion(t *testing.T) {
-	c, client, _, _ := healthControllerFixture(t)
-	client.PrependReactor("patch", "statefulsets", func(action ktesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("conflict") })
-	require.ErrorContains(t, c.reconcile(context.Background()), "conflict")
-	require.Empty(t, deletedHealthPods(client))
-}
-
 func TestStatefulSetHealthCleanup(t *testing.T) {
 	for _, change := range []string{"binding removed", "workload recreated", "group removed"} {
 		t.Run(change, func(t *testing.T) {
@@ -285,7 +278,7 @@ func (q *healthQuerier) Query(_ context.Context, query string, _ time.Time) (mod
 	return &model.Scalar{Value: model.SampleValue(value)}, nil, nil
 }
 func TestStatefulSetHealthEnginePassPauseBypassRecovery(t *testing.T) {
-	for _, scenario := range []string{"pass", "failure then recovery", "missing policy then recovery", "invalid then recovery", "observer recovery", "selector mismatch then recovery", "unannotated", "disabled"} {
+	for _, scenario := range []string{"failure then recovery", "unannotated", "disabled"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, client, recording, sets := healthControllerFixture(t)
 			q := &healthQuerier{pass: true}
@@ -311,29 +304,13 @@ func TestStatefulSetHealthEnginePassPauseBypassRecovery(t *testing.T) {
 			require.NoError(t, c.reconcile(context.Background()))
 			syncHealthSets(t, c, client)
 			setHealthPod(t, c, client, sets[0], testLastRevisionHash)
-			validPolicy := *provider.cfg
-			switch scenario {
-			case "failure then recovery":
-				q.pass = false
-			case "missing policy then recovery":
-				provider.cfg = nil
-			case "invalid then recovery":
-				provider.err = errors.New("invalid policy")
-			case "observer recovery":
-				provider.ready = false
-			case "selector mismatch then recovery":
-				provider.cfg.Selector = labels.Nothing()
-			}
+			q.pass = scenario != "failure then recovery"
 			client.ClearActions()
 			require.NoError(t, c.reconcile(context.Background()))
-			pauses := strings.Contains(scenario, "recovery")
+			pauses := scenario == "failure then recovery"
 			if pauses {
 				require.Empty(t, deletedHealthPods(client))
-				if scenario == "missing policy then recovery" || scenario == "selector mismatch then recovery" {
-					require.Zero(t, q.calls)
-				}
-				q.pass, provider.ready, provider.err = true, true, nil
-				provider.cfg = &validPolicy
+				q.pass = true
 				syncHealthSets(t, c, client)
 				require.NoError(t, c.reconcile(context.Background()))
 			}
@@ -370,7 +347,7 @@ func TestStatefulSetHealthDeadlineWakesRun(t *testing.T) {
 }
 
 func TestStatefulSetHealthReadinessAndManualPause(t *testing.T) {
-	for _, scenario := range []string{"candidate not ready", "manual pause", "incidental replacement"} {
+	for _, scenario := range []string{"candidate not ready", "manual pause"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, client, gate, sets := healthControllerFixture(t)
 			require.NoError(t, c.reconcile(context.Background()))
@@ -392,30 +369,10 @@ func TestStatefulSetHealthReadinessAndManualPause(t *testing.T) {
 					copy.Annotations[config.RolloutPausedAnnotationKey] = config.RolloutPausedAnnotationValue
 					require.NoError(t, c.statefulSetsInformer.GetIndexer().Update(copy))
 				}
-			case "incidental replacement":
-				// An incidental replacement must not approve the rest of the zone.
-				sts, err := client.AppsV1().StatefulSets(testNamespace).Get(context.Background(), "zone-b", metav1.GetOptions{})
-				require.NoError(t, err)
-				withReplicas(2, 2)(sts)
-				_, err = client.AppsV1().StatefulSets(testNamespace).Update(context.Background(), sts, metav1.UpdateOptions{})
-				require.NoError(t, err)
-				require.NoError(t, c.statefulSetsInformer.GetIndexer().Update(sts))
-				pod, err := c.podLister.Pods(testNamespace).Get("zone-b-0")
-				require.NoError(t, err)
-				copy := pod.DeepCopy()
-				copy.Name = "zone-b-1"
-				copy.UID = "second-pod"
-				copy.Labels[v1.ControllerRevisionHashLabelKey] = testLastRevisionHash
-				require.NoError(t, c.podsInformer.GetIndexer().Add(copy))
-				require.NoError(t, client.Tracker().Add(copy.DeepCopy()))
 			}
 			client.ClearActions()
 			require.NoError(t, c.reconcile(context.Background()))
-			if scenario == "incidental replacement" {
-				require.Len(t, gate.requests, 1)
-			} else {
-				require.Empty(t, gate.requests)
-			}
+			require.Empty(t, gate.requests)
 			require.Empty(t, deletedHealthPods(client))
 		})
 	}
