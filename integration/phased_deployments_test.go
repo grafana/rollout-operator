@@ -260,7 +260,7 @@ func phasedHealthPolicy(name string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "rollout-operator.grafana.com/v1", "kind": "RolloutHealthCheck", "metadata": map[string]interface{}{"name": name},
 		"spec": map[string]interface{}{"selector": map[string]interface{}{"matchLabels": map[string]interface{}{config.RolloutPhasedLabelKey: "true"}}, "prometheusURL": "http://127.0.0.1:1",
-			"checks": []interface{}{map[string]interface{}{"name": "availability", "query": "scalar(sum(rate(up{${targetMatchers}}[${range}])))", "successQuery": "${current} >= bool ${baseline}", "errorPolicy": map[string]interface{}{"retryInterval": "1s", "maxAttempts": int64(1), "exhaustedAction": "Pause"}}}},
+			"checks": []interface{}{map[string]interface{}{"name": "availability", "query": "scalar(sum(rate(up{${targetMatchers}}[${range}])))", "successQuery": "${current} >= bool ${baseline}", "interval": "1s", "onError": map[string]interface{}{"action": "Pause"}}}},
 	}}
 }
 

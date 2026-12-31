@@ -323,7 +323,7 @@ func TestDeploymentHealthSharedEngineRecovery(t *testing.T) {
 			now := at.Add(time.Minute)
 			c.now = func() time.Time { return now }
 			q := &healthQuerier{pass: true}
-			cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, QueryTimeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", FailurePolicy: healthcheck.FailurePolicy{ConsecutiveFailures: 1, ConsecutiveSuccesses: 1, ReevaluationInterval: 2 * time.Second, ExceededAction: healthcheck.ActionPause}}}}
+			cfg := &healthcheck.Config{Name: "health", Namespace: "test", UID: "policy", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "availability", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", RequiredSuccesses: 1, Interval: 2 * time.Second}}}
 			provider := &healthProvider{ready: true, cfg: cfg}
 			switch scenario {
 			case "missing policy":
@@ -628,7 +628,7 @@ func TestDeploymentDisabledPolicyRecheckedAfterOtherQuery(t *testing.T) {
 	zr, zp := deploymentHealthPopulation(z, true)
 	c, client, _ := phasedTestController(t, a, z, b, ar, ap, zr, zp)
 	disabled := &healthcheck.Config{Name: "health", Namespace: "test", UID: "one", Selector: labels.Everything(), Checks: []healthcheck.Check{{Name: "check", Disabled: true}}}
-	enabled := &healthcheck.Config{Name: "other", Namespace: "test", UID: "two", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "check", Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", CurrentRange: time.Minute, BaselineRange: time.Minute, QueryTimeout: time.Second, FailurePolicy: healthcheck.FailurePolicy{ConsecutiveSuccesses: 1, ReevaluationInterval: time.Second}}}}
+	enabled := &healthcheck.Config{Name: "other", Namespace: "test", UID: "two", Selector: labels.Everything(), PrometheusURL: "http://prometheus", Checks: []healthcheck.Check{{Name: "check", Query: "sum(up{${targetMatchers}}[${range}])", SuccessQuery: "${current} > bool ${baseline}", CurrentRange: time.Minute, BaselineRange: time.Minute, Timeout: time.Second, RequiredSuccesses: 1, Interval: time.Second}}}
 	q := &healthQuerier{pass: true, onQuery: func() { disabled.Checks[0].Disabled = false }}
 	engine := healthcheck.NewGate(deploymentPolicyProvider{"health": disabled, "other": enabled}, healthcheck.NewEvaluator(func(string) (healthcheck.Querier, error) { return q, nil }, nil, log.NewNopLogger()), nil, nil, log.NewNopLogger())
 	c.SetHealthCheck(engine)
