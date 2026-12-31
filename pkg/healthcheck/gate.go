@@ -116,6 +116,26 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	if cfg == nil || decision.ShouldPause {
 		return decision
 	}
+	enabled := false
+	for _, check := range cfg.Checks {
+		enabled = enabled || !check.Disabled
+	}
+	if !enabled && len(cfg.Checks) > 0 {
+		state.reset()
+		return g.finalize(req, state, Decision{Reason: "all health checks are explicitly disabled"}, false)
+	}
+	if req.ComparisonProblem != "" {
+		state.reset()
+		return g.finalize(req, state, Decision{ShouldPause: true, Reason: req.ComparisonProblem, RequeueAfter: time.Second}, true)
+	}
+	switch req.ComparisonException {
+	case FirstZone, InitialDeployment, UnchangedRecovery:
+		state.reset()
+		return g.finalize(req, state, Decision{Reason: "health policy binding is valid; " + string(req.ComparisonException)}, false)
+	case "":
+	default:
+		return g.pauseMisconfigured(req, state, "unknown comparison exception")
+	}
 	fingerprint := policyFingerprint(cfg)
 	if state.policy != fingerprint {
 		state.reset()

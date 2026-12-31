@@ -692,3 +692,38 @@ func TestMisconfiguredRecordsShareGroupGaugeUntilBothAreForgotten(t *testing.T) 
 	require.Zero(t, testutil.ToFloat64(g.metrics.Misconfigured.WithLabelValues(first.RolloutGroup)))
 	require.Zero(t, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues(first.RolloutGroup)))
 }
+
+func TestBindingValidationDoesNotQueryOrCacheHealthApproval(t *testing.T) {
+	check := testCheck()
+	g, q, _, req := engineFixture(t, check)
+	q.sequence = sequence(1, 1, 0, 1, 1, 0)
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	calls := len(q.calls)
+	req.ComparisonException = InitialDeployment
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Len(t, q.calls, calls, "binding-only validation must not query")
+	require.Empty(t, progressForTest(g, req), "initial-rollout validation must not retain health progress")
+	req.ComparisonException = ""
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause, "binding validity is not a cached health approval")
+	require.Len(t, q.calls, calls+3)
+	req.WorkloadUID = ""
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause, "bound state still requires explicit workload identity")
+}
+
+func TestDisabledChecksSkipMissingHistoryAndResetProgress(t *testing.T) {
+	check := testCheck()
+	check.RequiredSuccesses = 2
+	g, q, cfg, req := engineFixture(t, check)
+	q.sequence = sequence(1, 1, 1, 1, 1, 1)
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	cfg.Checks[0].Disabled = true
+	req.ComparisonProblem = "missing history"
+	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Len(t, q.calls, 3)
+	cfg.Checks[0].Disabled = false
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	require.Len(t, q.calls, 3)
+	req.ComparisonProblem = ""
+	req.Now = req.Now.Add(time.Hour)
+	require.True(t, g.Evaluate(context.Background(), req).ShouldPause, "reenabling requires fresh consecutive successes")
+}
