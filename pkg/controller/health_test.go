@@ -924,6 +924,14 @@ func TestStatefulSetHealthBaselineOwnedByZoneAcrossRestart(t *testing.T) {
 	require.Equal(t, int32(1), zone.Replicas)
 	anchor := f.statefulSet("zone-a")
 	require.NotContains(t, anchor.Annotations[healthZoneBaselineAnnotation], "zone-b-0")
+	// Simulate a clock change between zone starts: ordering must still select B.
+	f.updateSetAndCache("zone-a", func(sts *v1.StatefulSet) {
+		earlier, _ := readHealthZone(sts)
+		earlier.StartedAt = zone.StartedAt.Add(time.Hour)
+		data, err := json.Marshal(earlier)
+		require.NoError(t, err)
+		sts.Annotations[healthZoneBaselineAnnotation] = string(data)
+	})
 	f.syncSets()
 	f.setPod(f.sets[1], testLastRevisionHash)
 	restarted := &controllerHealthGate{decision: healthcheck.Decision{ShouldPause: true}}
