@@ -22,7 +22,7 @@ import (
 
 const PhasedDeploymentWebhookPath = "/admission/phased-deployment"
 
-var phasedStateKeys = []string{config.RolloutDependencyGateAnnotationKey, config.RolloutDependencyPhaseAnnotationKey, config.RolloutHadPausedAnnotationKey}
+var phasedStateKeys = []string{config.RolloutDependencyGateAnnotationKey, config.RolloutDependencyPhaseAnnotationKey, config.RolloutHadPausedAnnotationKey, phased.HealthBaselineAnnotation, phased.HealthInitialRolloutAnnotation, phased.ResumeGateAnnotation, phased.RecoveryCheckpointAnnotation, phased.RecoveryGateAnnotation}
 
 type phasedPatchOp struct {
 	Op    string      `json:"op"`
@@ -101,7 +101,7 @@ func admitPhasedDeployment(review admissionv1.AdmissionReview, controllerUsernam
 		hadPaused = old.Annotations[config.RolloutHadPausedAnnotationKey] == "true"
 	}
 	oldHeld := phased.IsOptedIn(old) && oldGate != "" && oldPhase == config.RolloutDependencyPhaseWaiting
-	if !phased.IsOptedIn(dep) || deps == "" {
+	if !phased.IsOptedIn(dep) || (deps == "" && !phased.HasHealthBinding(dep)) {
 		// Remove state on opt-out or when a Deployment becomes a first zone. Only
 		// release a pause actually imposed by our old gate, preserving manual pause.
 		if oldHeld {
@@ -136,6 +136,31 @@ func admitPhasedDeployment(review admissionv1.AdmissionReview, controllerUsernam
 			// already persisted for this rollout identity.
 			phase = config.RolloutDependencyPhaseComplete
 		}
+		if phased.HasHealthBinding(dep) {
+			if req.Operation == admissionv1.Create || (phased.IsOptedIn(old) && oldGate == gate && old.Annotations[phased.HealthInitialRolloutAnnotation] == gate) {
+				desired[phased.HealthInitialRolloutAnnotation] = gate
+			}
+		}
+		// Historical samples are controller-owned. Never trust incoming history
+		// on CREATE, a new identity, or an ordinary user update.
+		if phased.HasHealthBinding(dep) && old != nil && oldGate == gate {
+			baseline := old.Annotations[phased.HealthBaselineAnnotation]
+			if req.UserInfo.Username == controllerUsername && oldHeld {
+				baseline = dep.Annotations[phased.HealthBaselineAnnotation]
+			}
+			if baseline != "" {
+				desired[phased.HealthBaselineAnnotation] = baseline
+			}
+		}
+		// spec.paused=false is also routinely sent by declarative clients.
+		// Only an explicit request naming the persisted gate withdraws manual intent.
+		if oldHeld && oldGate == gate && dep.Annotations[phased.ResumeGateAnnotation] == gate && req.UserInfo.Username != controllerUsername {
+			hadPaused = false
+			if phase == config.RolloutDependencyPhaseWaiting {
+				desired[phased.ResumeGateAnnotation] = gate
+			}
+		}
+		preserveRecoveryState(dep, old, gate, oldGate, oldHeld, req.UserInfo.Username == controllerUsername, desired)
 		desired[config.RolloutDependencyGateAnnotationKey] = gate
 		desired[config.RolloutDependencyPhaseAnnotationKey] = phase
 		desired[config.RolloutHadPausedAnnotationKey] = strconv.FormatBool(hadPaused)
@@ -176,4 +201,54 @@ func admitPhasedDeployment(review admissionv1.AdmissionReview, controllerUsernam
 	patchType := admissionv1.PatchTypeJSONPatch
 	response.PatchType, response.Patch = &patchType, patch
 	return response
+}
+
+// Recovery metadata is derived from persisted objects, never incoming user
+// annotations. CREATE/recreation cannot import a previous workload's checkpoint.
+func preserveRecoveryState(dep, old *appsv1.Deployment, gate, oldGate string, oldHeld, controller bool, desired map[string]string) {
+	if !phased.HasHealthBinding(dep) || old == nil || old.UID == "" || dep.UID != old.UID {
+		return
+	}
+	oldIdentity, err := phased.GateID(old)
+	if err != nil {
+		return
+	}
+	cp, valid := phased.ReadRecoveryCheckpoint(old)
+	_, oldRecovery := phased.Recovery(old)
+	protected := phased.IsOptedIn(old) && oldGate == oldIdentity && oldGate != ""
+	valid = valid && protected && (cp.UpgradeGate == oldGate || oldRecovery)
+	if gate == oldGate && protected {
+		// Only the controller may fill history while the current gate is held.
+		if controller && oldHeld {
+			if value := dep.Annotations[phased.RecoveryCheckpointAnnotation]; value != "" {
+				desired[phased.RecoveryCheckpointAnnotation] = value
+			}
+		} else if valid {
+			desired[phased.RecoveryCheckpointAnnotation] = old.Annotations[phased.RecoveryCheckpointAnnotation]
+		}
+		if oldRecovery && valid {
+			desired[phased.RecoveryGateAnnotation] = gate
+		}
+		return
+	}
+	if gate == oldIdentity {
+		return
+	}
+	if valid && cp.Template == phased.TemplateFingerprint(dep.Spec.Template) &&
+		(phased.TemplateFingerprint(old.Spec.Template) != cp.Template || oldRecovery) {
+		desired[phased.RecoveryCheckpointAnnotation] = old.Annotations[phased.RecoveryCheckpointAnnotation]
+		desired[phased.RecoveryGateAnnotation] = gate
+		return
+	}
+	// A waiting zone has not started its requested version; retain its previous
+	// version through another forward request rather than checkpointing that request.
+	if valid && (oldHeld || !phased.IsFullyRolledOut(old)) {
+		cp.UpgradeGate = gate
+	} else if phased.IsFullyRolledOut(old) {
+		cp = &phased.RecoveryCheckpoint{WorkloadUID: old.UID, UpgradeGate: gate, Template: phased.TemplateFingerprint(old.Spec.Template)}
+	} else {
+		return
+	}
+	data, _ := json.Marshal(cp)
+	desired[phased.RecoveryCheckpointAnnotation] = string(data)
 }

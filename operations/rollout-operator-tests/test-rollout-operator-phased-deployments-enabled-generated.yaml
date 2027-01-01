@@ -207,6 +207,13 @@ rules:
   - watch
   - patch
 - apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+- apiGroups:
   - ""
   resources:
   - events
