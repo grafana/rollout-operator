@@ -2,6 +2,8 @@
 
 ## main / unreleased
 
+* [FEATURE] Add the opt-in RolloutHealthCheck API. The CRD schema and its CEL rules validate each policy. #576
+
 ## v0.43.0
 
 * [ENHANCEMENT] Updated dependencies, including: #555 #572 #573

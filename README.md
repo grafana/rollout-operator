@@ -669,3 +669,117 @@ The webhook Service must select `rollout-operator.grafana.com/leader: "true"` in
 Both Deployments must use the same namespace, Lease name, and Service application labels. Leadership loss exits the process; a replacement waits for Lease expiration before taking over.
 
 Depending on the failure scenario, the new leader may take time to start serving webhooks. During this window, `failurePolicy: Fail` ensures eviction and scale requests matching the configured webhooks are denied. See the [leader election runbook](docs/runbooks.md#leader-election-and-webhook-failover) for failover troubleshooting and kube-state-metrics Lease monitoring examples.
+
+## Rollout health checks
+
+A `RolloutHealthCheck` is a namespaced policy. It defines PromQL checks that a workload must pass before the next rollout step starts.
+
+This release adds the API and its validation. The operator does not evaluate the checks or gate rollouts yet.
+
+### Install the API
+
+1. Use Kubernetes 1.32 or later. The label-key rule uses the CEL format library, which needs Kubernetes 1.32.
+2. Set `_config.rollout_health_check_enabled: true` in the Jsonnet library. The library then installs the CRD.
+3. Install the CRD before you enable the operator. Use the CRD from the same operator version.
+
+This option adds no RBAC rules and no controller changes.
+
+### Policy fields
+
+See [the example policy](development/rollout-health-check-example.yaml).
+
+| Field | Required | Default | Description |
+| --- | --- | --- | --- |
+| `selector.matchLabels` | Yes | | 1 to 128 labels. A workload must have all of these labels to use the policy. |
+| `prometheusURL` | Yes | | The base URL of the Prometheus HTTP API. Use `http` or `https` with a host. Do not put user credentials in the URL. The limit is 8 KiB. |
+| `checks` | Yes | | 1 to 64 checks. |
+| `checks[].name` | Yes | | A name that is unique in the policy. The limit is 256 characters. The operator removes leading and trailing spaces. |
+| `checks[].query` | Yes | | PromQL that returns one scalar. The limit is 16 KiB. |
+| `checks[].successQuery` | Yes | | PromQL that returns scalar `1` for pass or `0` for fail. The limit is 16 KiB. |
+| `checks[].currentRange` | No | `5m` | The query range for the candidate pods. |
+| `checks[].baselineRange` | No | `10m` | The query range for the stable pods at the baseline time. |
+| `checks[].interval` | No | `30s` | The minimum time between two evaluations of the check. |
+| `checks[].requiredSuccesses` | No | `1` | The number of consecutive pass results that the rollout needs to continue. |
+| `checks[].timeout` | No | `10s` | The maximum time for one evaluation. This time includes all three queries. |
+| `checks[].onError` | No | `{action: Pause}` | The action for a query that fails or times out. |
+| `checks[].onNoData` | No | `{action: Pause}` | The action for a query that returns no data. |
+| `checks[].disabled` | No | `false` | If `true`, the gate does not evaluate the check. |
+
+Write `interval` and `timeout` as Go durations that are more than zero, for example `1.5s`. Write `currentRange` and `baselineRange` in whole `ms`, `s`, `m`, or `h` units, for example `90s` or `1h30m`. PromQL accepts these units. The limit for each range is 64 characters. All counts must be 1 or more.
+
+### Query placeholders
+
+Each `query` must contain these placeholders:
+
+- `${targetMatchers}`: the namespace and pod label matchers for the pods under evaluation.
+- `${range}`: the value of `currentRange` or `baselineRange`.
+
+Each `successQuery` must contain these placeholders:
+
+- `${current}`: the result of `query` for the candidate pods.
+- `${baseline}`: the result of `query` for the stable pods at the baseline time.
+
+The API server rejects all other `${...}` placeholders. Admission does not run PromQL and does not connect to Prometheus.
+
+### Results and actions
+
+Each evaluation of a check gives one of four results: pass, fail, error, or no data.
+
+- A fail result always pauses the rollout. No setting lets a rollout continue after a fail result.
+- The rollout continues after `requiredSuccesses` consecutive pass results. Each other result sets this count to zero.
+- A canceled evaluation gives no result.
+- The gate continues to evaluate a paused rollout. If the workload becomes healthy again, the rollout continues after the necessary pass results.
+
+`onError` and `onNoData` set the action for error results and no-data results. The default action is `Pause`.
+
+- `{action: Proceed, after: 3}` lets the rollout continue at the third consecutive result of that kind. The gate also emits a warning.
+- If you omit `after`, its value is `1`. You can set `after` only with `Proceed`.
+- Error results and no-data results have separate counts.
+- A `Proceed` action does not count as a pass result.
+- A missing, invalid, or mismatched policy binding always pauses the rollout. `onError` and `onNoData` do not change this behavior.
+
+The separate counts for pass results and error results follow [Argo Rollouts analysis](https://argoproj.github.io/argo-rollouts/features/analysis/). An Argo AnalysisRun stops at its final result. This gate continues to retry a paused rollout. The `Proceed` action for errors and no data is specific to this operator.
+
+### Validation
+
+The API server validates each CREATE request and each UPDATE request in all namespaces. It uses the CRD schema and its CEL rules.
+
+The CEL rules validate durations, placeholders, label keys, URLs, and unique check names. The size limits in the field table keep the cost of the CEL rules in the Kubernetes budget.
+
+The Go function `healthcheck.Parse` decodes a policy that the API server admitted. It applies the defaults and builds the label selector and the durations. It also rejects values that make the engine unsafe:
+
+- Durations that are zero or less.
+- Ranges that are not a whole number of milliseconds.
+- Counts that are less than 1.
+- Unknown actions, and `after` with `Pause`.
+
+These rules stop a policy that an older CRD admitted. If `Parse` returns an error, it returns no configuration. A rollout that uses this policy then pauses.
+
+### Go API
+
+The `healthcheck` package defines these types:
+
+- `Config` and `Check`: the parsed policy.
+- `EvaluateRequest`, `EvaluateResponse`, and `CheckEvaluation`: the input and the raw results of an evaluator.
+- `Request` and `Decision`: the input and the result of a gate. These types do not depend on the workload kind.
+
+A controller supplies the candidate pods, the stable pods, and the baseline time in each `Request`. It also supplies the identity of the workload. A bound policy needs all of these identity fields:
+
+| Field | Value |
+| --- | --- |
+| `Namespace`, `TargetKind`, `TargetName` | The namespace, kind, and name of the workload. |
+| `WorkloadUID` | The `metadata.uid` of the workload, not of its pods. A recreated workload gets a new UID, so it does not get the state of the old workload. |
+| `RolloutRevision` | The desired version. It changes for each new rollout, including a restart and a rollback. |
+| `RolloutStep` | An opaque identifier for one transition in the revision. It changes when the candidate pods, the stable pods, or the baseline time change. It stays the same for retries. |
+
+Do not use the rollout group or pod names in place of these fields.
+
+A controller sets `ComparisonProblem` when it cannot supply valid comparison inputs. A controller sets `ComparisonException` only for a transition that it can prove:
+
+- `FirstZone`: the first zone of a rollout.
+- `InitialDeployment`: the first deployment of a workload.
+- `UnchangedRecovery`: a recovery that did not change the pods.
+
+These transitions need a valid binding, but they do not need a historical comparison.
+
+The gate ignores `ComparisonProblem` only in two cases: no policy is bound, or the policy disables all of its checks.

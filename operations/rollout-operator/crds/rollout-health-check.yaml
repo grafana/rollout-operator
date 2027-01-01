@@ -1,0 +1,194 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: rollouthealthchecks.rollout-operator.grafana.com
+spec:
+  group: rollout-operator.grafana.com
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required:
+                - selector
+                - prometheusURL
+                - checks
+              properties:
+                selector:
+                  type: object
+                  description: The labels that a workload must have to use this policy. The policy does not apply to a workload without these labels.
+                  required:
+                    - matchLabels
+                  properties:
+                    matchLabels:
+                      type: object
+                      description: Label keys and values. A workload must have all of these labels. Specify 1 to 128 labels.
+                      minProperties: 1
+                      maxProperties: 128
+                      x-kubernetes-validations:
+                        - rule: "self.all(key, !format.qualifiedName().validate(key).hasValue())"
+                          message: Each selector key must be a valid Kubernetes label key.
+                      additionalProperties:
+                        type: string
+                        maxLength: 63
+                        pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$'
+                prometheusURL:
+                  type: string
+                  description: The base URL of the Prometheus HTTP API. Use the http or https scheme. Do not put user credentials in the URL.
+                  minLength: 1
+                  maxLength: 8192
+                  x-kubernetes-validations:
+                    - rule: "size(bytes(self)) <= 8192"
+                      message: prometheusURL must be 8 KiB or less.
+                    - rule: "isURL(self.trim()) && url(self.trim()).getScheme() in ['http', 'https'] && url(self.trim()).getHostname() != ''"
+                      message: prometheusURL must be an http or https URL with a host.
+                    - rule: "!self.trim().matches('^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@')"
+                      message: prometheusURL must not contain user credentials.
+                checks:
+                  type: array
+                  description: The PromQL health checks. The gate evaluates these checks before the next rollout step starts. Specify 1 to 64 checks.
+                  minItems: 1
+                  maxItems: 64
+                  x-kubernetes-validations:
+                    - rule: "self.all(check, self.exists_one(other, other.name.trim() == check.name.trim()))"
+                      message: Each check name must be unique. The comparison ignores leading and trailing spaces.
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - query
+                      - successQuery
+                    properties:
+                      name:
+                        type: string
+                        description: The name of the check. The name must be unique in this policy. The operator removes leading and trailing spaces.
+                        minLength: 1
+                        maxLength: 256
+                        x-kubernetes-validations:
+                          - rule: "self.trim() != ''"
+                            message: The check name must contain a character that is not a space.
+                      currentRange:
+                        type: string
+                        description: The range that replaces ${range} in the query for the candidate pods. Use whole ms, s, m, or h units, for example 90s or 1h30m.
+                        default: 5m
+                        maxLength: 64
+                        x-kubernetes-validations:
+                          - rule: "self.matches('^([0-9]+(ms|s|m|h))+$')"
+                            message: Use whole ms, s, m, or h units, for example 90s or 1h30m.
+                          - rule: "duration(self) > duration('0s')"
+                            message: The duration must be more than zero.
+                      baselineRange:
+                        type: string
+                        description: The range that replaces ${range} in the query for the stable pods at the baseline time. Use whole ms, s, m, or h units.
+                        default: 10m
+                        maxLength: 64
+                        x-kubernetes-validations:
+                          - rule: "self.matches('^([0-9]+(ms|s|m|h))+$')"
+                            message: Use whole ms, s, m, or h units, for example 90s or 1h30m.
+                          - rule: "duration(self) > duration('0s')"
+                            message: The duration must be more than zero.
+                      interval:
+                        type: string
+                        description: The minimum time between two evaluations of this check. Use a Go duration, for example 30s.
+                        default: 30s
+                        x-kubernetes-validations:
+                          - rule: "duration(self) > duration('0s')"
+                            message: Use a Go duration that is more than zero, for example 30s.
+                      requiredSuccesses:
+                        type: integer
+                        description: The number of consecutive successful measurements that the rollout needs to continue. All other results set the count to zero.
+                        minimum: 1
+                        default: 1
+                      timeout:
+                        type: string
+                        description: The maximum time for one evaluation. This time includes the current query, the baseline query, and the success query.
+                        default: 10s
+                        x-kubernetes-validations:
+                          - rule: "duration(self) > duration('0s')"
+                            message: Use a Go duration that is more than zero, for example 10s.
+                      onError:
+                        type: object
+                        description: What the gate does when a query fails or times out. Pause stops the rollout. Proceed lets the rollout continue without a measurement.
+                        default:
+                          action: Pause
+                        required: [action]
+                        properties:
+                          action:
+                            type: string
+                            description: Pause or Proceed.
+                            enum: [Pause, Proceed]
+                          after:
+                            type: integer
+                            minimum: 1
+                            description: Use only with Proceed. The rollout continues at the Nth consecutive result of this kind. The default is 1.
+                        x-kubernetes-validations:
+                          - rule: "!has(self.after) || self.action == 'Proceed'"
+                            message: Set after only when action is Proceed.
+                      onNoData:
+                        type: object
+                        description: What the gate does when a query returns no data. Pause stops the rollout. Proceed lets the rollout continue without a measurement.
+                        default:
+                          action: Pause
+                        required: [action]
+                        properties:
+                          action:
+                            type: string
+                            description: Pause or Proceed.
+                            enum: [Pause, Proceed]
+                          after:
+                            type: integer
+                            minimum: 1
+                            description: Use only with Proceed. The rollout continues at the Nth consecutive result of this kind. The default is 1.
+                        x-kubernetes-validations:
+                          - rule: "!has(self.after) || self.action == 'Proceed'"
+                            message: Set after only when action is Proceed.
+                      disabled:
+                        type: boolean
+                        description: If true, the gate does not evaluate this check. The other checks stay active.
+                      query:
+                        type: string
+                        description: |
+                          PromQL that returns one scalar. The query must contain ${targetMatchers} and ${range}. The operator replaces ${targetMatchers} with namespace and pod matchers.
+                        minLength: 1
+                        maxLength: 16384
+                        x-kubernetes-validations:
+                          - rule: "size(bytes(self)) <= 16384"
+                            message: The query must be 16 KiB or less.
+                          - rule: "self.contains('${targetMatchers}') && self.contains('${range}')"
+                            message: The query must contain ${targetMatchers} and ${range}.
+                          # Each known placeholder becomes '#}', not an empty string.
+                          # The '}' stays, so an unknown placeholder that contains a
+                          # known placeholder still matches the pattern.
+                          - rule: >-
+                              !self.replace('${targetMatchers}', '#}').replace('${range}', '#}').matches(r'\$\{[^}]*\}')
+                            message: The query contains an unknown placeholder. Use only ${targetMatchers} and ${range}.
+                      successQuery:
+                        type: string
+                        description: |
+                          PromQL that returns scalar 1 for pass or scalar 0 for fail. The query must contain ${current} and ${baseline}. The operator replaces them with the results of query.
+                        minLength: 1
+                        maxLength: 16384
+                        x-kubernetes-validations:
+                          - rule: "size(bytes(self)) <= 16384"
+                            message: The success query must be 16 KiB or less.
+                          - rule: "self.contains('${current}') && self.contains('${baseline}')"
+                            message: The success query must contain ${current} and ${baseline}.
+                          # Each known placeholder becomes '#}', not an empty string.
+                          # The '}' stays, so an unknown placeholder that contains a
+                          # known placeholder still matches the pattern.
+                          - rule: >-
+                              !self.replace('${current}', '#}').replace('${baseline}', '#}').matches(r'\$\{[^}]*\}')
+                            message: The success query contains an unknown placeholder. Use only ${current} and ${baseline}.
+  scope: Namespaced
+  names:
+    kind: RolloutHealthCheck
+    plural: rollouthealthchecks
+    singular: rollouthealthcheck
+    shortNames:
+      - rhc

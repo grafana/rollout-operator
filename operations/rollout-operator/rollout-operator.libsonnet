@@ -28,6 +28,8 @@
 
   _config+:: {
     rollout_operator_enabled: true,
+    // Install the RolloutHealthCheck CRD. The CRD schema and its CEL rules validate each policy.
+    rollout_health_check_enabled: false,
     rollout_operator_leader_election_enabled: false,
 
     // Configure the rollout operator to accept webhook requests made as part of scaling
@@ -63,6 +65,8 @@
   assert !$._config.ignore_rollout_operator_zpdb_eviction_webhook_failures || $._config.rollout_operator_webhooks_enabled : 'ignore_rollout_operator_zpdb_eviction_webhook_failures requires rollout_operator_webhooks_enabled=true',
   assert !$._config.ignore_rollout_operator_zpdb_validation_webhook_failures || $._config.rollout_operator_webhooks_enabled : 'ignore_rollout_operator_zpdb_validation_webhook_failures requires rollout_operator_webhooks_enabled=true',
   assert !$._config.replica_template_custom_resource_definition_enabled || $._config.rollout_operator_webhooks_enabled : 'replica_template_custom_resource_definition_enabled requires rollout_operator_webhooks_enabled=true',
+
+  rollout_health_check_custom_resource: if !$._config.rollout_health_check_enabled then null else std.parseYaml(importstr 'crds/rollout-health-check.yaml'),
 
   local enableWebhooks = $._config.rollout_operator_replica_template_access_enabled || $._config.rollout_operator_webhooks_enabled,
 

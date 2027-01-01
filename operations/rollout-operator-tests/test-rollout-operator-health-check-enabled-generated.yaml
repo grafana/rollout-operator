@@ -1,0 +1,690 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rollout-operator
+  namespace: default
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: replicatemplates.rollout-operator.grafana.com
+spec:
+  group: rollout-operator.grafana.com
+  names:
+    categories:
+    - all
+    kind: ReplicaTemplate
+    plural: replicatemplates
+    singular: replicatemplate
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - description: Status replicas
+      jsonPath: .status.replicas
+      name: StatusReplicas
+      type: string
+    - description: Spec replicas
+      jsonPath: .spec.replicas
+      name: SpecReplicas
+      type: string
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          spec:
+            properties:
+              labelSelector:
+                type: string
+              replicas:
+                default: 1
+                minimum: 0
+                type: integer
+            type: object
+          status:
+            properties:
+              replicas:
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      scale:
+        labelSelectorPath: .spec.labelSelector
+        specReplicasPath: .spec.replicas
+        statusReplicasPath: .status.replicas
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: rollouthealthchecks.rollout-operator.grafana.com
+spec:
+  group: rollout-operator.grafana.com
+  names:
+    kind: RolloutHealthCheck
+    plural: rollouthealthchecks
+    shortNames:
+    - rhc
+    singular: rollouthealthcheck
+  scope: Namespaced
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          spec:
+            properties:
+              checks:
+                description: The PromQL health checks. The gate evaluates these checks
+                  before the next rollout step starts. Specify 1 to 64 checks.
+                items:
+                  properties:
+                    baselineRange:
+                      default: 10m
+                      description: The range that replaces ${range} in the query for
+                        the stable pods at the baseline time. Use whole ms, s, m,
+                        or h units.
+                      maxLength: 64
+                      type: string
+                      x-kubernetes-validations:
+                      - message: Use whole ms, s, m, or h units, for example 90s or
+                          1h30m.
+                        rule: self.matches('^([0-9]+(ms|s|m|h))+$')
+                      - message: The duration must be more than zero.
+                        rule: duration(self) > duration('0s')
+                    currentRange:
+                      default: 5m
+                      description: The range that replaces ${range} in the query for
+                        the candidate pods. Use whole ms, s, m, or h units, for example
+                        90s or 1h30m.
+                      maxLength: 64
+                      type: string
+                      x-kubernetes-validations:
+                      - message: Use whole ms, s, m, or h units, for example 90s or
+                          1h30m.
+                        rule: self.matches('^([0-9]+(ms|s|m|h))+$')
+                      - message: The duration must be more than zero.
+                        rule: duration(self) > duration('0s')
+                    disabled:
+                      description: If true, the gate does not evaluate this check.
+                        The other checks stay active.
+                      type: boolean
+                    interval:
+                      default: 30s
+                      description: The minimum time between two evaluations of this
+                        check. Use a Go duration, for example 30s.
+                      type: string
+                      x-kubernetes-validations:
+                      - message: Use a Go duration that is more than zero, for example
+                          30s.
+                        rule: duration(self) > duration('0s')
+                    name:
+                      description: The name of the check. The name must be unique
+                        in this policy. The operator removes leading and trailing
+                        spaces.
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: The check name must contain a character that is not
+                          a space.
+                        rule: self.trim() != ''
+                    onError:
+                      default:
+                        action: Pause
+                      description: What the gate does when a query fails or times
+                        out. Pause stops the rollout. Proceed lets the rollout continue
+                        without a measurement.
+                      properties:
+                        action:
+                          description: Pause or Proceed.
+                          enum:
+                          - Pause
+                          - Proceed
+                          type: string
+                        after:
+                          description: Use only with Proceed. The rollout continues
+                            at the Nth consecutive result of this kind. The default
+                            is 1.
+                          minimum: 1
+                          type: integer
+                      required:
+                      - action
+                      type: object
+                      x-kubernetes-validations:
+                      - message: Set after only when action is Proceed.
+                        rule: '!has(self.after) || self.action == ''Proceed'''
+                    onNoData:
+                      default:
+                        action: Pause
+                      description: What the gate does when a query returns no data.
+                        Pause stops the rollout. Proceed lets the rollout continue
+                        without a measurement.
+                      properties:
+                        action:
+                          description: Pause or Proceed.
+                          enum:
+                          - Pause
+                          - Proceed
+                          type: string
+                        after:
+                          description: Use only with Proceed. The rollout continues
+                            at the Nth consecutive result of this kind. The default
+                            is 1.
+                          minimum: 1
+                          type: integer
+                      required:
+                      - action
+                      type: object
+                      x-kubernetes-validations:
+                      - message: Set after only when action is Proceed.
+                        rule: '!has(self.after) || self.action == ''Proceed'''
+                    query:
+                      description: |
+                        PromQL that returns one scalar. The query must contain ${targetMatchers} and ${range}. The operator replaces ${targetMatchers} with namespace and pod matchers.
+                      maxLength: 16384
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: The query must be 16 KiB or less.
+                        rule: size(bytes(self)) <= 16384
+                      - message: The query must contain ${targetMatchers} and ${range}.
+                        rule: self.contains('${targetMatchers}') && self.contains('${range}')
+                      - message: The query contains an unknown placeholder. Use only
+                          ${targetMatchers} and ${range}.
+                        rule: '!self.replace(''${targetMatchers}'', ''#}'').replace(''${range}'',
+                          ''#}'').matches(r''\$\{[^}]*\}'')'
+                    requiredSuccesses:
+                      default: 1
+                      description: The number of consecutive successful measurements
+                        that the rollout needs to continue. All other results set
+                        the count to zero.
+                      minimum: 1
+                      type: integer
+                    successQuery:
+                      description: |
+                        PromQL that returns scalar 1 for pass or scalar 0 for fail. The query must contain ${current} and ${baseline}. The operator replaces them with the results of query.
+                      maxLength: 16384
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: The success query must be 16 KiB or less.
+                        rule: size(bytes(self)) <= 16384
+                      - message: The success query must contain ${current} and ${baseline}.
+                        rule: self.contains('${current}') && self.contains('${baseline}')
+                      - message: The success query contains an unknown placeholder.
+                          Use only ${current} and ${baseline}.
+                        rule: '!self.replace(''${current}'', ''#}'').replace(''${baseline}'',
+                          ''#}'').matches(r''\$\{[^}]*\}'')'
+                    timeout:
+                      default: 10s
+                      description: The maximum time for one evaluation. This time
+                        includes the current query, the baseline query, and the success
+                        query.
+                      type: string
+                      x-kubernetes-validations:
+                      - message: Use a Go duration that is more than zero, for example
+                          10s.
+                        rule: duration(self) > duration('0s')
+                  required:
+                  - name
+                  - query
+                  - successQuery
+                  type: object
+                maxItems: 64
+                minItems: 1
+                type: array
+                x-kubernetes-validations:
+                - message: Each check name must be unique. The comparison ignores
+                    leading and trailing spaces.
+                  rule: self.all(check, self.exists_one(other, other.name.trim() ==
+                    check.name.trim()))
+              prometheusURL:
+                description: The base URL of the Prometheus HTTP API. Use the http
+                  or https scheme. Do not put user credentials in the URL.
+                maxLength: 8192
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: prometheusURL must be 8 KiB or less.
+                  rule: size(bytes(self)) <= 8192
+                - message: prometheusURL must be an http or https URL with a host.
+                  rule: isURL(self.trim()) && url(self.trim()).getScheme() in ['http',
+                    'https'] && url(self.trim()).getHostname() != ''
+                - message: prometheusURL must not contain user credentials.
+                  rule: '!self.trim().matches(''^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@'')'
+              selector:
+                description: The labels that a workload must have to use this policy.
+                  The policy does not apply to a workload without these labels.
+                properties:
+                  matchLabels:
+                    additionalProperties:
+                      maxLength: 63
+                      pattern: ^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$
+                      type: string
+                    description: Label keys and values. A workload must have all of
+                      these labels. Specify 1 to 128 labels.
+                    maxProperties: 128
+                    minProperties: 1
+                    type: object
+                    x-kubernetes-validations:
+                    - message: Each selector key must be a valid Kubernetes label
+                        key.
+                      rule: self.all(key, !format.qualifiedName().validate(key).hasValue())
+                required:
+                - matchLabels
+                type: object
+            required:
+            - selector
+            - prometheusURL
+            - checks
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: zoneawarepoddisruptionbudgets.rollout-operator.grafana.com
+spec:
+  group: rollout-operator.grafana.com
+  names:
+    kind: ZoneAwarePodDisruptionBudget
+    plural: zoneawarepoddisruptionbudgets
+    shortNames:
+    - zpdb
+    singular: zoneawarepoddisruptionbudget
+  scope: Namespaced
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          spec:
+            properties:
+              crossZoneEvictionDelay:
+                description: An optional duration that defines the minimum time that
+                  must elapse after a pod returns to a ready state before another
+                  pod for the same partition can be evicted. The value must be a valid
+                  Go duration string (e.g. "20m", "1h"). This field is only applicable
+                  when podNamePartitionRegex is set.
+                type: string
+              maxUnavailable:
+                description: The number of pods that can be unavailable within a zone
+                  or partition.
+                minimum: 0
+                type: integer
+              maxUnavailablePercentage:
+                description: Calculate the maxUnavailable value as a percentage of
+                  the StatefulSet's spec.Replica count. This option is not supported
+                  when using podNamePartitionRegex.
+                maximum: 100
+                minimum: 0
+                type: integer
+              podNamePartitionRegex:
+                description: A regular expression for returning a partition name given
+                  a pod name. This field is optional and should only be used when
+                  the ZoneAwarePodDisruptionBudget is to be scoped to a partition,
+                  such as a multi-zone ingester deployment with ingest_storage_enabled.
+                  Enabling this changes the ZPDB functionality such that minAvailability
+                  is applied across ALL zones for a given partition. When not enabled,
+                  the minAvailability is applied to pods within the eviction zone
+                  assuming there are no disruptions in the other zones.
+                type: string
+              podNameRegexGroup:
+                description: The regular expression capture group number that contains
+                  the partition name. This field is only required when the podNamePartitionRegex
+                  field is set and has more then one grouping. The default value is
+                  1 and 1-based indexing is used.
+                minimum: 1
+                type: integer
+              selector:
+                description: A selector for finding pods and statefulsets that this
+                  ZoneAwarePodDisruptionBudget applies to.
+                properties:
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                required:
+                - matchLabels
+                type: object
+            required:
+            - selector
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rollout-operator-default-webhook-cert-update-role
+rules:
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingwebhookconfigurations
+  - mutatingwebhookconfigurations
+  verbs:
+  - list
+  - patch
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rollout-operator-default-webhook-cert-secret-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rollout-operator-default-webhook-cert-update-role
+subjects:
+- kind: ServiceAccount
+  name: rollout-operator
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rollout-operator-role
+  namespace: default
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - list
+  - get
+  - watch
+  - delete
+- apiGroups:
+  - apps
+  resources:
+  - statefulsets
+  verbs:
+  - list
+  - get
+  - watch
+  - patch
+- apiGroups:
+  - apps
+  resources:
+  - statefulsets/status
+  verbs:
+  - update
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - update
+  - create
+- apiGroups:
+  - rollout-operator.grafana.com
+  resources:
+  - zoneawarepoddisruptionbudgets
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rollout-operator-webhook-cert-secret-role
+  namespace: default
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - rollout-operator-self-signed-certificate
+  resources:
+  - secrets
+  verbs:
+  - update
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rollout-operator-rolebinding
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rollout-operator-role
+subjects:
+- kind: ServiceAccount
+  name: rollout-operator
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rollout-operator-webhook-cert-secret-rolebinding
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rollout-operator-webhook-cert-secret-role
+subjects:
+- kind: ServiceAccount
+  name: rollout-operator
+  namespace: default
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rollout-operator
+  namespace: default
+spec:
+  ports:
+  - name: https
+    port: 443
+    protocol: TCP
+    targetPort: 8443
+  selector:
+    name: rollout-operator
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rollout-operator
+  namespace: default
+spec:
+  minReadySeconds: 10
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      name: rollout-operator
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        name: rollout-operator
+    spec:
+      containers:
+      - args:
+        - -kubernetes.namespace=default
+        - -server-tls.enabled=true
+        - -use-zone-tracker=true
+        - -zone-tracker.config-map-name=rollout-operator-zone-tracker
+        image: grafana/rollout-operator:v0.43.0
+        imagePullPolicy: IfNotPresent
+        name: rollout-operator
+        ports:
+        - containerPort: 8001
+          name: http-metrics
+        - containerPort: 8443
+          name: https
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8001
+          initialDelaySeconds: 5
+          timeoutSeconds: 1
+        resources:
+          limits:
+            memory: 200Mi
+          requests:
+            cpu: 100m
+            memory: 100Mi
+      serviceAccountName: rollout-operator
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  labels:
+    grafana.com/inject-rollout-operator-ca: "true"
+    grafana.com/namespace: default
+  name: prepare-downscale-default
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: rollout-operator
+      namespace: default
+      path: /admission/prepare-downscale
+      port: 443
+  failurePolicy: Fail
+  matchPolicy: Equivalent
+  name: prepare-downscale-default.grafana.com
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: default
+  rules:
+  - apiGroups:
+    - apps
+    apiVersions:
+    - v1
+    operations:
+    - UPDATE
+    resources:
+    - statefulsets
+    - statefulsets/scale
+    scope: Namespaced
+  sideEffects: NoneOnDryRun
+  timeoutSeconds: 10
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  labels:
+    grafana.com/inject-rollout-operator-ca: "true"
+    grafana.com/namespace: default
+  name: no-downscale-default
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: rollout-operator
+      namespace: default
+      path: /admission/no-downscale
+      port: 443
+  failurePolicy: Fail
+  matchPolicy: Equivalent
+  name: no-downscale-default.grafana.com
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: default
+  rules:
+  - apiGroups:
+    - apps
+    apiVersions:
+    - v1
+    operations:
+    - UPDATE
+    resources:
+    - statefulsets
+    - statefulsets/scale
+    scope: Namespaced
+  sideEffects: None
+  timeoutSeconds: 10
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  labels:
+    grafana.com/inject-rollout-operator-ca: "true"
+    grafana.com/namespace: default
+  name: pod-eviction-default
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: rollout-operator
+      namespace: default
+      path: /admission/pod-eviction
+      port: 443
+  failurePolicy: Fail
+  name: pod-eviction-default.grafana.com
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: default
+  rules:
+  - apiGroups:
+    - ""
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    resources:
+    - pods/eviction
+    scope: Namespaced
+  sideEffects: None
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  labels:
+    grafana.com/inject-rollout-operator-ca: "true"
+    grafana.com/namespace: default
+  name: zpdb-validation-default
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: rollout-operator
+      namespace: default
+      path: /admission/zpdb-validation
+      port: 443
+  failurePolicy: Fail
+  name: zpdb-validation-default.grafana.com
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: default
+  rules:
+  - apiGroups:
+    - rollout-operator.grafana.com
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - zoneawarepoddisruptionbudgets
+    scope: Namespaced
+  sideEffects: None
