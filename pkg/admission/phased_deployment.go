@@ -30,7 +30,7 @@ type phasedPatchOp struct {
 	Value interface{} `json:"value,omitempty"`
 }
 
-// NewPhasedDeploymentWebhook builds a dormant admission handler. Runtime wiring
+// NewPhasedDeploymentWebhook builds an admission handler. Runtime wiring
 // must supply the authenticated username of the controller's service account;
 // only that identity may complete a gate without an active bypass. This does not register
 // an HTTP endpoint or a MutatingWebhookConfiguration.

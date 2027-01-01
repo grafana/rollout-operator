@@ -61,6 +61,7 @@ deny contains msg if {
 deny contains msg if {
     obj := input[_].contents
     obj.kind == "MutatingWebhookConfiguration"
+    obj.webhooks[0].clientConfig.service.path != "/admission/phased-deployment"
     obj.webhooks[0].sideEffects != "NoneOnDryRun"
     msg := sprintf("MutatingWebhookConfiguration has unexpected webhook sideEffect , %v. Expected NoneOnDryRun, got %v", [display_name(obj), obj.webhooks[0].sideEffects])
 }
@@ -136,4 +137,12 @@ deny contains msg if {
 	is_zpdb_validation_webhook(obj)
     not webhook_rule_present(obj, rule)
     msg := sprintf("ValidatingWebhookConfiguration does not have expected rule, %v. Expected %v, got %v", [display_name(obj), rule, obj.webhooks[0].rules])
+}
+# Phased admission performs no external calls, including on non-dry-run requests.
+deny contains msg if {
+    obj := input[_].contents
+    obj.kind == "MutatingWebhookConfiguration"
+    obj.webhooks[0].clientConfig.service.path == "/admission/phased-deployment"
+    obj.webhooks[0].sideEffects != "None"
+    msg := sprintf("Phased Deployment admission must declare no side effects, %v", [display_name(obj)])
 }
