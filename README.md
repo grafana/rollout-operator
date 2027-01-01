@@ -674,7 +674,7 @@ Depending on the failure scenario, the new leader may take time to start serving
 
 A `RolloutHealthCheck` is a namespaced policy. It defines PromQL checks that a workload must pass before the next rollout step starts.
 
-This release adds the API, its validation, and a reusable engine that evaluates the checks. The operator does not connect the engine to a rollout controller yet.
+This release adds the API, its validation, and a reusable engine that evaluates the checks. In this release, the operator does not connect the engine to a rollout controller.
 
 ### Install the API
 
@@ -794,12 +794,14 @@ The `healthcheck` package contains a reusable engine. A workload controller call
 
 - `Start(ctx)` waits until the initial event handlers synchronize. You can cancel the context to stop the wait.
 - `Stop()` is safe to call more than one time.
-- `Ready()` reports the readiness of the observer. A watch error sets the readiness to false. The gate pauses all bound rollouts while the observer is not ready.
+- `Ready()` reports the readiness of the observer. A watch error sets the readiness to false.
 - `Lookup(name)` returns the parsed policy. It reports a missing policy separately from an observer that is not ready. Do not change the configuration that `Lookup` returns.
 
 If an update makes a policy invalid, the observer keeps the error. It does not keep the old configuration. A bound workload then pauses until you correct or delete the policy.
 
 The observer identifies each policy by its Kubernetes UID. A late delete event for an old policy cannot remove a newer policy with the same name from the cache.
+
+The informer sends each policy again every 5 minutes. The observer does not count this resync as an update, and it logs the resync only at debug level.
 
 #### Evaluator
 
@@ -809,7 +811,7 @@ The observer identifies each policy by its Kubernetes UID. A late delete event f
 2. It runs `query` for the stable pods at the baseline time.
 3. It runs `successQuery` with the two results.
 
-All three queries share the `timeout` of the check. The request must supply the namespace, the candidate pods, the stable pods, and the baseline time.
+All three queries share the `timeout` of the check. The evaluator also sends the remaining time to Prometheus as the query timeout. Thus Prometheus stops a query after the client stops waiting for it.
 
 `${targetMatchers}` contains only namespace and pod matchers. Thus a query can use application metrics and kube-state-metrics series.
 
@@ -840,14 +842,26 @@ The gate operates as follows:
 
 The gate serializes concurrent calls for one identity. Calls for different identities can query Prometheus at the same time. The gate never holds its registry mutex during a network call.
 
-The health-check binding is optional. A workload without a binding does not use the gate. A workload with an explicit binding pauses in these conditions:
+The health-check binding is optional. If a workload has no binding, the gate returns a proceed decision and runs no queries. A workload with an explicit binding pauses in these conditions:
 
 - The policy does not exist.
 - The policy is not valid.
+- The policy has no checks.
 - The policy is in a different namespace.
 - The policy selector does not match the workload labels.
 
 A paused workload continues automatically after you correct the policy, the binding, or the workload labels. To stop health checks for a workload, remove its binding. A broken binding sets all pass counts to zero, so the workload must pass the policy again.
+
+The gate also pauses in these conditions. The `onError` and `onNoData` actions cannot change these pauses:
+
+- The controller reports a comparison problem.
+- The request has no candidate pods, no stable pods, or no baseline time.
+- The request does not identify the workload, the revision, and the rollout step.
+- The observer is not ready.
+
+These pauses can continue for a long time. The gate retries them after 10 seconds. It logs a pause and sends an event when the reason of the pause changes. It does not log or send the same reason again at each retry.
+
+While the observer is not ready, the gate keeps the consecutive results of each check. After the observer is ready again, the gate queries each check again before it uses a result. Thus a short watch error does not remove the progress of a rollout.
 
 Call `Gate.Forget` when a rollout completes or when you delete a workload. `Forget` releases the state of that identity. It resets the record under the evaluation mutex. The gate removes an empty record after the last holder and the last waiting caller leave. Thus cleanup cannot create two locks for one identity.
 
@@ -860,7 +874,7 @@ To enable events and metrics, give the engine an event recorder and a Prometheus
 | Metric | Description |
 | --- | --- |
 | `rollout_operator_health_check_observer_ready` | 1 when the observer is ready. |
-| `rollout_operator_health_check_configurations_observed_total` | The policy events that the observer received, by outcome. |
+| `rollout_operator_health_check_configurations_observed_total` | The policy events that the observer received, by outcome. A resync is not an event. |
 | `rollout_operator_health_check_evaluations_total` | The check evaluations, by result. |
 | `rollout_operator_health_check_query_duration_seconds` | The duration of each Prometheus query. |
 | `rollout_operator_health_check_blocked` | 1 when a health check blocks a rollout group. |
@@ -868,5 +882,7 @@ To enable events and metrics, give the engine an event recorder and a Prometheus
 | `rollout_operator_health_check_misconfigured_total` | The misconfigured bindings that the gate found, by rollout group. |
 
 A group gauge stays at 1 while one or more tracked workloads in the group have that condition. After you forget all workloads in a deleted group, call `Metrics.DeleteGroup` to remove its series.
+
+The engine logs the result of each evaluation at info or warning level. It logs each passed check and the start of each evaluation at debug level.
 
 The operator does not start the engine from `main` in this release. This release adds no controller hooks and no RBAC rules.
