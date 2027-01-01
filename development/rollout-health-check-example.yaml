@@ -9,6 +9,7 @@ spec:
       rollout-group: ingester
   prometheusURL: http://prometheus:9090
   checks:
+    # A strict check. Each query error and each no-data result pauses the rollout.
     - name: request-error-rate
       currentRange: 5m
       baselineRange: 10m
@@ -38,3 +39,29 @@ spec:
           +
           (${current} < bool (2 * ${baseline}))
         ) > bool 0
+    # Block uploads fail rarely, so this series can have no samples in the range.
+    # Three consecutive no-data results let the rollout continue. A query error pauses it.
+    - name: block-upload-failure-rate
+      interval: 30s
+      onError:
+        action: Pause
+      onNoData:
+        action: Proceed
+        after: 3
+      query: scalar(sum(rate(cortex_ingester_shipper_upload_failures_total{${targetMatchers}}[${range}])))
+      successQuery: ${current} <= bool (1.5 * ${baseline})
+    # A best-effort check. Five consecutive query errors let the rollout continue.
+    # A no-data result pauses the rollout, because onNoData uses the default action.
+    - name: memory-growth
+      interval: 30s
+      onError:
+        action: Proceed
+        after: 5
+      query: scalar(max(max_over_time(container_memory_working_set_bytes{${targetMatchers}, container="ingester"}[${range}])))
+      successQuery: ${current} <= bool (1.2 * ${baseline})
+    # Only the new version exports this illustrative metric, so the stable pods have no baseline.
+    # The check stays in the policy with disabled: true. Enable it when all zones export the metric.
+    - name: canary-only-metric
+      disabled: true
+      query: scalar(sum(rate(example_new_version_errors_total{${targetMatchers}}[${range}])))
+      successQuery: ${current} <= bool ${baseline}

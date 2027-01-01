@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/yaml"
 
 	"github.com/grafana/rollout-operator/pkg/healthcheck"
 )
@@ -42,6 +44,17 @@ func TestHealthCheckCRDValidation(t *testing.T) {
 	savedCheck := saved.Object["spec"].(map[string]interface{})["checks"].([]interface{})[0].(map[string]interface{})
 	require.Equal(t, "5m", savedCheck["currentRange"], "the API server must apply the schema default")
 	require.Equal(t, "10m", savedCheck["baselineRange"], "the API server must apply the schema default")
+	t.Run("documented example", func(t *testing.T) {
+		data, err := os.ReadFile("../development/rollout-health-check-example.yaml")
+		require.NoError(t, err)
+		example := &unstructured.Unstructured{}
+		require.NoError(t, yaml.Unmarshal(data, &example.Object))
+		example.SetNamespace("default")
+		created, err := resource.Create(ctx, example, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+		require.NoError(t, err, "the API server must admit the documented example")
+		_, err = healthcheck.Parse(created)
+		require.NoError(t, err)
+	})
 	checksOfSize := func(n int) []interface{} {
 		checks := make([]interface{}, n)
 		for i := range checks {
