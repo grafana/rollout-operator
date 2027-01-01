@@ -2,6 +2,7 @@
 
 ## main / unreleased
 
+* [FEATURE] Add a reusable health-check engine: a policy observer, a Prometheus evaluator, and a rollout gate. #578
 * [FEATURE] Add the opt-in RolloutHealthCheck API. The CRD schema and its CEL rules validate each policy. #576
 
 ## v0.43.0
