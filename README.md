@@ -679,7 +679,7 @@ This release adds the API and its validation. The operator does not evaluate the
 ### Install the API
 
 1. Use Kubernetes 1.32 or later. The label-key rule uses the CEL format library, which needs Kubernetes 1.32.
-2. Set `_config.rollout_health_check_enabled: true` in the Jsonnet library. The library then installs the CRD. This option does not need the webhooks.
+2. Set `_config.rollout_health_check_enabled: true` in the Jsonnet library. The library then installs the CRD.
 3. Install the CRD before you enable the operator. Use the CRD from the same operator version.
 
 This option adds no RBAC rules and no controller changes.
@@ -742,7 +742,7 @@ The separate counts for pass results and error results follow [Argo Rollouts ana
 
 ### Validation
 
-The API server validates each CREATE request and each UPDATE request in all namespaces. It uses the CRD schema and its CEL rules. No webhook and no running operator are necessary.
+The API server validates each CREATE request and each UPDATE request in all namespaces. It uses the CRD schema and its CEL rules.
 
 The CEL rules validate durations, placeholders, label keys, URLs, and unique check names. The size limits in the field table keep the cost of the CEL rules in the Kubernetes budget.
 

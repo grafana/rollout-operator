@@ -18,7 +18,7 @@ import (
 	"github.com/grafana/rollout-operator/pkg/healthcheck"
 )
 
-// No operator or webhook is installed: the API server must enforce the contract.
+// The test installs only the CRD. The API server validates each policy with the CRD schema and its CEL rules.
 func TestHealthCheckCRDValidation(t *testing.T) {
 	ctx := context.Background()
 	cluster := createKindCluster(t)
