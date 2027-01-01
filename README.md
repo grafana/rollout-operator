@@ -674,7 +674,7 @@ Depending on the failure scenario, the new leader may take time to start serving
 
 A `RolloutHealthCheck` is a namespaced policy. It defines PromQL checks that a workload must pass before the next rollout step starts.
 
-This release adds the API, its validation, and a reusable engine that evaluates the checks. In this release, the operator does not connect the engine to a rollout controller.
+The operator contains the API, its validation, and a reusable engine that evaluates the checks. The StatefulSet controller can use the engine to gate zone progression.
 
 ### Install the API
 
@@ -682,7 +682,11 @@ This release adds the API, its validation, and a reusable engine that evaluates 
 2. Set `_config.rollout_health_check_enabled: true` in the Jsonnet library. The library then installs the CRD.
 3. Install the CRD before you enable the operator. Use the CRD from the same operator version.
 
-This option adds no RBAC rules and no controller changes.
+This option also sets `-health-check.enabled=true` on the operator. It grants namespace-scoped permissions to get, list, and watch policies, and to create and patch events. If the flag is false, StatefulSet rollouts do not change. The default is false.
+
+### Bind a workload
+
+Set the `grafana.com/rollout-health-check` annotation on the workload to the name of the policy. The policy must be in the same namespace as the workload. The `selector` of the policy must match the labels of the workload.
 
 ### Policy fields
 
@@ -885,4 +889,90 @@ A group gauge stays at 1 while one or more tracked workloads in the group have t
 
 The engine logs the result of each evaluation at info or warning level. It logs each passed check and the start of each evaluation at debug level.
 
-The operator does not start the engine from `main` in this release. This release adds no controller hooks and no RBAC rules.
+If `-health-check.enabled=true`, the operator starts the observer and gives the gate to the StatefulSet controller.
+
+### StatefulSet zone progression
+
+Health gating applies to StatefulSets that use the `OnDelete` update strategy in a rollout group. Each zone is one StatefulSet. For zones A, B, and C, the controller operates as follows:
+
+1. Zone A is the first zone. The controller validates its binding. It does not query historical metrics for the first zone.
+2. Before zone B starts, the policy of B compares the current measurements of A with the measurements of A before its update.
+3. Before zone C starts, the policy of C compares B with the history of B.
+4. The last zone has no successor, so no gate follows it.
+
+The comparison never combines earlier zones. Thus a healthy zone A cannot hide a regression in zone B.
+
+To gate a transition, bind the successor. A StatefulSet without a binding keeps its usual rollout behavior.
+
+#### Authorization
+
+The controller stores the authorization of each zone before it deletes pods. After a restart, an approved zone can complete without another gate. An incidental pod replacement does not authorize a blocked zone. The usual readiness, manual-pause, and disruption-budget rules still apply.
+
+#### Baseline records
+
+Each participating StatefulSet has one `grafana.com/rollout-health-check-baseline` annotation. Only the controller writes it. There is no record for the full rollout group.
+
+A waiting record contains the workload UID, the desired version, and the predecessor. A waiting record does not authorize the zone. The predecessor reference has a safety function. If the history of the predecessor is lost, the next comparison cannot silently move to an earlier healthy zone.
+
+The controller writes the started record after the disruption checks, immediately before it tries to delete the first pod. The started record contains these values:
+
+- The timestamp of the zone before the update.
+- The starting ordinal and the replica count.
+- The excluded ordinals.
+- The binding and the selection labels.
+
+The started record also authorizes the zone to complete. The historical population excludes missing pods. It also excludes incidental replacements that already have the desired revision. The controller rejects a copied record after a recreation or after a change of the desired version.
+
+#### Write order and failures
+
+The controller writes in this sequence:
+
+1. It writes the predecessor reference to each waiting successor.
+2. It writes the started record of the zone.
+3. It deletes pods.
+
+If a write fails, the controller does not delete pods. A retry can only hold the successors until the predecessor has its history. If a pod deletion fails, the controller keeps the same timestamp across retries and restarts.
+
+If the history of the predecessor is missing, progression pauses. The controller does not use a different zone. These writes are not one atomic transaction across Kubernetes objects. When a rollout completes, or when the full group opts out, the controller removes the zone records.
+
+#### Pod populations
+
+Pod names pair the current population with the historical population. A replacement pod has a different UID but the same name. Historical queries use these names at the recorded timestamp of the zone. The current pod UIDs identify the cached evaluation state. The controller does not store historical UIDs.
+
+If Prometheus has no historical samples for these pods, the `onNoData` action of the policy applies. The controller never uses a different zone or a newer timestamp.
+
+A change of the replica count keeps the existing records. It does not create history for the changed population. If the current pod names are different from the recorded pod names, the bound successor pauses. The controller logs a warning and retries. It does not compare populations that do not match. This rule applies to these pods:
+
+- Added pods.
+- Removed pods.
+- Replacements on the new revision that existed before the capture.
+
+If you restore the recorded population, evaluation starts again. A missing legacy baseline also pauses the successor. A timestamp of the rollout group cannot supply the history of one zone.
+
+#### Versions and cleanup
+
+Workload UIDs and desired pod versions keep the records separate across recreations, updates, and rollbacks. A zone does not become a predecessor only because its pods already have the desired revision.
+
+If the desired versions arrive one at a time, the controller keeps the records of participants with no version change. When a rollout completes, the controller removes its records and its cached gate state. The next rollout captures new baselines.
+
+#### Retries and binding errors
+
+- A failed check pauses zone progression. The controller reconciles again at the next deadline of the policy. This deadline can be shorter than `-reconcile.interval`.
+- The observer starts asynchronously. While its cache is not available, bound transitions pause and unbound workloads continue.
+- An explicit binding to a missing, invalid, or mismatched policy pauses the transition. The controller emits misconfiguration events and metrics. It retries every 10 seconds until you correct the problem.
+- If you remove the annotation, the transition continues without health checks.
+- The next evaluation uses a corrected policy or binding.
+
+#### Fresh reads before approval
+
+Before the controller authorizes progress, it reads the relevant workload and pod data from the API again. It skips these reads when the decision is a pause.
+
+The controller discards the result and schedules a retry if one of these items changed:
+
+- A binding.
+- A manual pause.
+- A desired version.
+- The group membership.
+- The identity or readiness of a pod.
+
+These reads and the approval patch are not one atomic transaction. A different object can change between its read and a later pod deletion. This feature does not add an observation delay after pods become ready.
