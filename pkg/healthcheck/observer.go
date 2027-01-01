@@ -122,7 +122,12 @@ func (o *Observer) Lookup(name string) (*Config, error) {
 
 func (o *Observer) addOrUpdate(obj *unstructured.Unstructured) {
 	updated, generation, err := o.cache.addOrUpdateRaw(obj)
-	if err != nil {
+	if !updated && generation == obj.GetGeneration() {
+		// An informer resync sends the same generation again. This is not a change.
+		level.Debug(o.logger).Log("msg", "rollout health check configuration unchanged", "name", obj.GetName(), "generation", generation)
+		return
+	}
+	if err != nil && updated {
 		level.Error(o.logger).Log("msg", "rollout health check configuration error", "name", obj.GetName(), "err", err)
 		// The cache retains the validation error; consumers must pause, not use stale rules.
 		if o.metrics != nil {

@@ -553,7 +553,8 @@ func TestMissingBindingRecoveryAndExplicitOptOut(t *testing.T) {
 	require.Zero(t, testutil.ToFloat64(g.metrics.Blocked.WithLabelValues(req.RolloutGroup)))
 }
 
-func TestObserverUnavailabilityDiscardsCachedApproval(t *testing.T) {
+// An observer outage expires the cached approval but keeps the consecutive counts.
+func TestObserverUnavailabilityExpiresCachedApprovalAndKeepsProgress(t *testing.T) {
 	check := testCheck()
 	check.RequiredSuccesses = 2
 	g, q, cfg, req := engineFixture(t, check)
@@ -566,11 +567,24 @@ func TestObserverUnavailabilityDiscardsCachedApproval(t *testing.T) {
 	req.Now = req.Now.Add(check.Interval)
 	require.False(t, g.Evaluate(context.Background(), req).ShouldPause)
 	observer.ready.Store(false)
-	require.True(t, g.Evaluate(context.Background(), req).ShouldPause)
+	unready := g.Evaluate(context.Background(), req)
+	require.True(t, unready.ShouldPause)
+	require.Equal(t, lastingPauseRetry, unready.RequeueAfter)
+	calls := len(q.calls)
 	observer.ready.Store(true)
+	// The interval has not elapsed, but the gate must query again.
 	decision := g.Evaluate(context.Background(), req)
-	require.True(t, decision.ShouldPause)
-	require.Contains(t, decision.Reason, "have 1")
+	require.Greater(t, len(q.calls), calls, "an observer outage must expire the cached approval")
+	require.False(t, decision.ShouldPause, decision.Reason)
+
+	// A failed measurement after the outage still pauses.
+	observer.ready.Store(false)
+	g.Evaluate(context.Background(), req)
+	observer.ready.Store(true)
+	q.sequence, q.seqIdx = sequence(1, 1, 0), 0
+	failed := g.Evaluate(context.Background(), req)
+	require.True(t, failed.ShouldPause)
+	require.Contains(t, failed.Reason, "failed")
 }
 
 // Every query in one measurement must receive the same deadline. Blocking the

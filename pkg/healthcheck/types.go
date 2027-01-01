@@ -69,7 +69,8 @@ type Decision struct {
 	// Reason is a human-readable explanation when ShouldPause or a warning/misconfiguration occurred.
 	Reason string
 	// RequeueAfter is the delay until the next check is due, including when the
-	// current decision permits progress.
+	// current decision permits progress. For a pause that the next call cannot fix
+	// by itself, such as a broken binding, it is a fixed retry delay of 10 seconds.
 	RequeueAfter time.Duration
 }
 

@@ -23,6 +23,10 @@ const (
 	eventBlocked       = "RolloutBlockedByHealthCheck"
 	eventMisconfigured = "RolloutHealthCheckMisconfigured"
 	eventWarn          = "RolloutHealthCheckWarn"
+
+	// lastingPauseRetry is the retry delay for a pause that the next call cannot
+	// fix by itself, for example a broken binding or a missing baseline.
+	lastingPauseRetry = 10 * time.Second
 )
 
 // ConfigProvider looks up a policy in one namespace. (nil, nil) means absent;
@@ -45,6 +49,9 @@ type rolloutState struct {
 	mutex  sync.Mutex
 	policy string
 	checks map[string]*checkProgress
+	// reported is the reason of the last pause that the gate logged and sent as an event.
+	// The gate does not log or send the same pause reason again until the decision changes.
+	reported string
 
 	// Gate.mu protects registration and reporting fields, allowing group gauges
 	// to aggregate status without acquiring another rollout's evaluation mutex.
@@ -56,6 +63,15 @@ type rolloutState struct {
 
 // Caller holds the state mutex. Reporting remains until the decision is updated.
 func (s *rolloutState) reset() { s.policy = ""; s.checks = nil }
+
+// expire makes every check due, but keeps the consecutive counts. Thus no cached
+// approval continues after an observer outage, and the rollout keeps its progress.
+// Caller holds the state mutex.
+func (s *rolloutState) expire() {
+	for _, p := range s.checks {
+		p.lastEvalAt = time.Time{}
+	}
+}
 
 // Gate decides whether progression to the next rollout step should pause for health checks.
 type Gate struct {
@@ -88,16 +104,18 @@ func (g *Gate) inspectBinding(req Request, state *rolloutState) (*Config, Decisi
 		state.reset()
 		return nil, g.finalize(req, state, Decision{}, false)
 	}
+	// Keep the consecutive counts, but query again after the observer is ready.
+	// The policy fingerprint detects a policy change during the outage.
 	if provider, ok := g.provider.(interface{ Ready() bool }); ok && !provider.Ready() {
-		state.reset()
-		return nil, g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check observer is not ready", RequeueAfter: time.Second}, true)
+		state.expire()
+		return nil, g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check observer is not ready", RequeueAfter: lastingPauseRetry}, true)
 	}
 	cfg, problem := g.boundPolicy(req, name)
 	if problem != "" {
 		return nil, g.pauseMisconfigured(req, state, problem)
 	}
 	if req.Namespace == "" || req.TargetKind == "" || req.TargetName == "" || req.WorkloadUID == "" || req.RolloutRevision == "" || req.RolloutStep == "" {
-		return nil, g.finalize(req, state, Decision{ShouldPause: true, Reason: "namespace, kind, name, workload UID, rollout revision, and rollout step are required", RequeueAfter: time.Second}, true)
+		return nil, g.finalize(req, state, Decision{ShouldPause: true, Reason: "namespace, kind, name, workload UID, rollout revision, and rollout step are required", RequeueAfter: lastingPauseRetry}, true)
 	}
 	return cfg, Decision{}
 }
@@ -120,13 +138,16 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	for _, check := range cfg.Checks {
 		enabled = enabled || !check.Disabled
 	}
-	if !enabled && len(cfg.Checks) > 0 {
+	if len(cfg.Checks) == 0 {
+		return g.pauseMisconfigured(req, state, fmt.Sprintf("RolloutHealthCheck %q has no checks", cfg.Name))
+	}
+	if !enabled {
 		state.reset()
 		return g.finalize(req, state, Decision{Reason: "all health checks are explicitly disabled"}, false)
 	}
 	if req.ComparisonProblem != "" {
 		state.reset()
-		return g.finalize(req, state, Decision{ShouldPause: true, Reason: req.ComparisonProblem, RequeueAfter: time.Second}, true)
+		return g.finalize(req, state, Decision{ShouldPause: true, Reason: req.ComparisonProblem, RequeueAfter: lastingPauseRetry}, true)
 	}
 	switch req.ComparisonException {
 	case FirstZone, InitialDeployment, UnchangedRecovery:
@@ -135,6 +156,11 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 	case "":
 	default:
 		return g.pauseMisconfigured(req, state, "unknown comparison exception")
+	}
+	// Missing inputs always pause. An onError or onNoData exception must not let a rollout continue without a measurement.
+	if len(targetPodsFromCore(req.CandidatePods).Names) == 0 || len(targetPodsFromCore(req.StablePods).Names) == 0 || req.BaselineTime.IsZero() {
+		state.reset()
+		return g.finalize(req, state, Decision{ShouldPause: true, Reason: "candidate pods, stable pods, and a baseline time are required", RequeueAfter: lastingPauseRetry}, true)
 	}
 	fingerprint := policyFingerprint(cfg)
 	if state.policy != fingerprint {
@@ -165,7 +191,7 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 		}
 	}
 	if len(dueConfig.Checks) == 0 {
-		return g.finalize(req, state, Decision{}, false)
+		return g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check evaluation state is incomplete", RequeueAfter: time.Second}, false)
 	}
 	resp := g.evaluator.Evaluate(ctx, EvaluateRequest{
 		Config:        &dueConfig,
@@ -183,7 +209,7 @@ func (g *Gate) Evaluate(ctx context.Context, req Request) Decision {
 		return g.interrupted(req, state)
 	}
 	if provider, ok := g.provider.(interface{ Ready() bool }); ok && !provider.Ready() {
-		state.reset()
+		state.expire()
 		return g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check observer became unavailable during evaluation", RequeueAfter: time.Second}, false)
 	}
 	current, problem := g.boundPolicy(req, cfg.Name)
@@ -234,7 +260,7 @@ func (g *Gate) boundPolicy(req Request, name string) (*Config, string) {
 func (g *Gate) pauseMisconfigured(req Request, state *rolloutState, problem string) Decision {
 	state.reset()
 	g.reportMisconfigured(req, state, problem)
-	return Decision{ShouldPause: true, Reason: problem, RequeueAfter: time.Second}
+	return Decision{ShouldPause: true, Reason: problem, RequeueAfter: lastingPauseRetry}
 }
 
 func policyFingerprint(cfg *Config) string {
@@ -246,8 +272,12 @@ func (g *Gate) interrupted(req Request, state *rolloutState) Decision {
 	return g.finalize(req, state, Decision{ShouldPause: true, Reason: "health-check evaluation interrupted", RequeueAfter: time.Second}, false)
 }
 
+// Caller holds state.mutex.
 func (g *Gate) finalize(req Request, state *rolloutState, decision Decision, emitEvent bool) Decision {
 	g.setStatus(state, req.RolloutGroup, decision.ShouldPause, false)
+	if !decision.ShouldPause {
+		state.reported = ""
+	}
 	if !emitEvent {
 		return decision
 	}
@@ -255,6 +285,11 @@ func (g *Gate) finalize(req Request, state *rolloutState, decision Decision, emi
 	logFn := level.Info
 	if decision.ShouldPause {
 		action, event, logFn = "pause", eventBlocked, level.Warn
+		// A repeated pause reason gets only a debug log. This prevents a log and an event on each retry.
+		if state.reported == decision.Reason {
+			event, logFn = "", level.Debug
+		}
+		state.reported = decision.Reason
 	} else if decision.Reason != "" {
 		event, logFn = eventWarn, level.Warn
 	}
@@ -417,7 +452,7 @@ func (g *Gate) logPolicyOutcome(state *rolloutState, rolloutGroup, policy string
 	}
 
 	logFn := level.Info
-	if outcome == OutcomeSkipped {
+	if outcome == OutcomeSkipped || outcome == OutcomePass {
 		logFn = level.Debug
 	}
 	keyvals := []interface{}{
@@ -442,9 +477,16 @@ func (g *Gate) logPolicyOutcome(state *rolloutState, rolloutGroup, policy string
 	logFn(g.logger).Log(keyvals...)
 }
 
+// Caller holds state.mutex. The gate logs at error level only when the problem is new or changes.
 func (g *Gate) reportMisconfigured(req Request, state *rolloutState, msg string) {
-	level.Error(g.logger).Log("msg", "rollout health check misconfigured", "rollout_group", req.RolloutGroup, "workload_kind", req.TargetKind, "workload", req.TargetName, "detail", msg)
-	if g.setStatus(state, req.RolloutGroup, true, true) {
+	first := g.setStatus(state, req.RolloutGroup, true, true)
+	logFn := level.Debug
+	if first || state.reported != msg {
+		logFn = level.Error
+	}
+	state.reported = msg
+	logFn(g.logger).Log("msg", "rollout health check misconfigured", "rollout_group", req.RolloutGroup, "workload_kind", req.TargetKind, "workload", req.TargetName, "detail", msg)
+	if first {
 		g.event(req.EventTarget, corev1.EventTypeWarning, eventMisconfigured, msg)
 		if g.metrics != nil {
 			g.metrics.MisconfiguredTotal.WithLabelValues(req.RolloutGroup).Inc()
@@ -539,5 +581,6 @@ func (g *Gate) Forget(req Request) {
 	state, release := g.acquireState(requestStateKey(req))
 	defer release()
 	state.reset()
+	state.reported = ""
 	g.setStatus(state, req.RolloutGroup, false, false)
 }

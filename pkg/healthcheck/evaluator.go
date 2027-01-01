@@ -34,7 +34,14 @@ type prometheusQuerier struct {
 }
 
 func (q *prometheusQuerier) Query(ctx context.Context, query string, ts time.Time) (model.Value, v1.Warnings, error) {
-	value, warnings, _, err := q.api.Query(ctx, query, ts)
+	// Send the remaining time to Prometheus too. Prometheus then stops a query that the client no longer waits for.
+	var opts []v1.Option
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 {
+			opts = append(opts, v1.WithTimeout(remaining))
+		}
+	}
+	value, warnings, _, err := q.api.Query(ctx, query, ts, opts...)
 	return value, warnings, err
 }
 
@@ -75,7 +82,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvaluateRequest) EvaluateR
 	if req.Now.IsZero() {
 		req.Now = time.Now()
 	}
-	level.Info(e.logger).Log(
+	level.Debug(e.logger).Log(
 		"msg", "health check evaluation started",
 		"rollout_group", req.RolloutGroup,
 		"policy", req.Config.Name,
